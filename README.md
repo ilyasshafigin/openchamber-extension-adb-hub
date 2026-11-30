@@ -24,6 +24,8 @@ ADB commands run on the OpenChamber host, not on the device running the OpenCham
 - **Clear data** and **Uninstall** are separate from the launch controls. Before confirming, check the package, device, and Android user. Clearing data removes that app's data for the selected user; uninstalling removes the app and its data for that user. If the active Android user changes before confirmation, the action is rejected. Neither action changes the saved target, project configuration, or source of an active Logcat capture.
 - **Deep Links → Open in app** sends an HTTP(S) or custom-scheme link to the selected app. If that package cannot handle the link, ADB Hub reports a failure instead of opening another app. The link field is not saved.
 
+<a href="assets/adb-hub.png"><img src="assets/adb-hub.png" width="540" alt="ADB Hub panel showing app controls and the device and app lists"></a>
+
 ### Permissions
 
 Open **Permissions** in the main panel to see permissions requested by the selected app and their recorded grant state for the current Android user. **Grant** and **Revoke** are available only when ADB Hub can verify that the runtime permission is changeable; each action asks you to confirm the app, device, and user. **Unknown** does not mean denied. Use **Open system settings** for permissions ADB Hub cannot change. Other Android controls can still affect access.
@@ -52,6 +54,8 @@ Use each app's exact Android application ID. Entries appear in file order under 
 
 In the main panel, use **Add to project** beside an installed app to choose a label and save it to the project checkout shown in the form. This requires OpenChamber popover support and the **Files** permission. It creates a missing configuration file, but does not overwrite invalid JSON or add a duplicate entry. Changes are local until committed. ADB Hub does not share your last selected app or device through this file. Use **Refresh** to pick up manual changes to the app list.
 
+<a href="assets/work-status.png"><img src="assets/work-status.png" width="380" alt="ADB section in Work Status with quick actions for the selected project app"></a>
+
 ### Logcat
 
 Open **Logcat** in the ADB Hub panel and select **Start**. A capture stays pinned to the selected device and app; it does not start or switch sources automatically. To change the source, select **Stop**, choose the new target, and start again. **Work Status** actions always use the current project target and can be used while Logcat is running.
@@ -59,6 +63,8 @@ Open **Logcat** in the ADB Hub panel and select **Start**. A capture stays pinne
 **Back to target**, closing the panel, or switching projects does not stop a capture. Switching projects shows the new project's target; reopening Logcat shows the original capture source and recent entries. Restarting the app keeps the capture and updates its process filter when the new process appears. Disabling the extension or restarting its service ends the capture without automatically restarting it.
 
 Logcat keeps a bounded buffer in memory. **More → Clear buffer** clears that buffer, not the device's Logcat buffer. Logs may contain sensitive information; take care before copying or sharing them. Favorites set in ADB Hub stay in the local OpenChamber profile; favorites from the standalone Logcat are not imported.
+
+<a href="assets/logcat.png"><img src="assets/logcat.png" width="680" alt="ADB Hub Logcat capturing entries filtered by the Choreographer tag"></a>
 
 ## Development
 
