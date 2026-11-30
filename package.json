@@ -1,0 +1,33 @@
+{
+  "name": "adb-hub",
+  "version": "0.2.0",
+  "description": "Run Android app actions and view Logcat from OpenChamber",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ilyasshafigin/openchamber-extension-adb-hub.git"
+  },
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "openchamber-guest-bundle ui/main.ts ui/main.js && openchamber-guest-bundle --node service/main.ts service/main.js",
+    "check": "tsc --noEmit",
+    "test": "bun test",
+    "guest-check": "openchamber-guest-check"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.8.0" },
+    "id": "adb-hub",
+    "name": "ADB Hub",
+    "icon": "smartphone",
+    "contributes": {
+      "capabilities": ["sessions", "files"],
+      "panel": { "entry": "ui/index.html" },
+      "statusSection": { "entry": "ui/index.html", "title": "ADB", "height": 112, "requiresProject": true },
+      "service": { "entry": "service/main.js", "runtime": "host", "keepRunning": true, "permissions": { "exec": ["adb", "osascript"] } }
+    }
+  },
+  "dependencies": { "@openchamber/sdk": "2.8.0" },
+  "devDependencies": { "@types/bun": "1.3.12", "typescript": "5.9.3" }
+}

@@ -1,0 +1,154 @@
+import { describe, expect, test } from 'bun:test';
+import type { HostClient } from '@openchamber/sdk';
+import { copyScreenshot, installApk, readApkUser, takeScreenshot } from './device-tools';
+import { APK_CHUNK_BYTES, APK_MAX_BYTES, SCREENSHOT_MAX_BYTES } from './protocol';
+
+type Request = Parameters<HostClient['serviceRequest']>[0];
+function fakeHost(handler: (request: Request) => unknown | Promise<unknown>) {
+  const calls: Request[] = [];
+  const host = { serviceRequest: async (request: Request) => {
+    calls.push(request);
+    return { status: 200, body: JSON.stringify(await handler(request)) };
+  } } as Pick<HostClient, 'serviceRequest'>;
+  return { host, calls };
+}
+const current = () => true;
+const target = { serial: 'device-1', userId: 10 };
+
+describe('Снимок экрана и пользователь APK', () => {
+  test('возвращает только корректный ограниченный base64 и проверяет область', async () => {
+    const fake = fakeHost(() => ({ pngBase64: 'iVBORw==' }));
+    expect(await takeScreenshot(fake.host, target.serial, current)).toEqual({ pngBase64: 'iVBORw==' });
+    expect(await takeScreenshot(fake.host, target.serial, () => false)).toBeNull();
+    expect(fake.calls).toHaveLength(1);
+    const largeBase64 = 'A'.repeat(4 * 1024 * 1024);
+    expect(await takeScreenshot(fakeHost(() => ({ pngBase64: largeBase64 })).host, target.serial, current)).toEqual({ pngBase64: largeBase64 });
+    for (const pngBase64 of ['bad!', 'AA=A', 'A'.repeat(4 * Math.ceil(SCREENSHOT_MAX_BYTES / 3))]) {
+      await expect(takeScreenshot(fakeHost(() => ({ pngBase64 })).host, target.serial, current)).rejects.toThrow('Could not capture screenshot.');
+    }
+  });
+
+  test('копирует только подтверждённый актуальный снимок по безопасному идентификатору', async () => {
+    const copyId = '123e4567-e89b-42d3-a456-426614174000';
+    const fake = fakeHost(request => request.path === '/screenshot' ? { pngBase64: 'iVBORw==', copyId } : { ok: true });
+    expect(await takeScreenshot(fake.host, target.serial, current)).toEqual({ pngBase64: 'iVBORw==', copyId });
+    expect(await copyScreenshot(fake.host, copyId, current)).toBe(true);
+    expect(fake.calls[1]).toMatchObject({ method: 'POST', path: '/screenshot/copy', body: JSON.stringify({ copyId }) });
+    expect(await takeScreenshot(fakeHost(() => ({ pngBase64: 'iVBORw==', copyId: '../secret' })).host, target.serial, current)).toEqual({ pngBase64: 'iVBORw==' });
+    await expect(copyScreenshot(fake.host, '../secret', current)).rejects.toThrow('Take a new screenshot');
+    await expect(copyScreenshot(fakeHost(() => ({ ok: false })).host, copyId, current)).rejects.toThrow('Could not copy screenshot');
+    const expired = { serviceRequest: async () => ({ status: 404, body: '{"message":"secret"}' }) } as Pick<HostClient, 'serviceRequest'>;
+    await expect(copyScreenshot(expired, copyId, current)).rejects.toThrow('expired');
+    let active = true;
+    expect(await copyScreenshot(fakeHost(() => { active = false; return { ok: true }; }).host, copyId, () => active)).toBe(false);
+    expect(await copyScreenshot(fake.host, copyId, () => false)).toBe(false);
+  });
+
+  test('не возвращает устаревший результат и проверяет идентификатор пользователя', async () => {
+    let active = true;
+    const fake = fakeHost(() => { active = false; return { userId: 10 }; });
+    expect(await readApkUser(fake.host, target.serial, () => active)).toBeNull();
+    expect(await readApkUser(fakeHost(() => ({ userId: 10 })).host, target.serial, current)).toBe(10);
+    await expect(readApkUser(fakeHost(() => ({ userId: -1 })).host, target.serial, current)).rejects.toThrow('Could not read the Android user.');
+  });
+});
+
+describe('Установка APK', () => {
+  test('передаёт последовательные порции байтов, затем один commit и опрашивает тот же job', async () => {
+    const chunks: number[] = [];
+    const progress: unknown[] = [];
+    const fake = fakeHost(request => {
+      const body = request.body ? JSON.parse(request.body) : {};
+      if (request.path === '/apk/start') { expect(body).toEqual({ ...target, size: APK_CHUNK_BYTES + 17 }); return { id: 'job' }; }
+      if (request.path === '/apk/chunk') {
+        expect(body.id).toBe('job');
+        const bytes = atob(body.base64);
+        expect(body.offset).toBe(chunks.reduce((a, b) => a + b, 0));
+        expect(bytes.length).toBeLessThanOrEqual(APK_CHUNK_BYTES);
+        chunks.push(bytes.length);
+        return { offset: body.offset + bytes.length };
+      }
+      if (request.path === '/apk/commit') { expect(body).toEqual({ id: 'job' }); expect(progress.at(-1)).toEqual({ phase: 'installing' }); return { state: 'installing' }; }
+      expect(request.query).toEqual({ id: 'job' });
+      return { state: 'installed' };
+    });
+    expect(await installApk(fake.host, new Blob([new Uint8Array(APK_CHUNK_BYTES + 17)]), target, current, p => progress.push(p))).toBe('installed');
+    expect(chunks).toEqual([APK_CHUNK_BYTES, 17]);
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/chunk', '/apk/commit', '/apk/status']);
+    expect(progress).toEqual([{ phase: 'uploading', sent: 0, total: APK_CHUNK_BYTES + 17 }, { phase: 'uploading', sent: APK_CHUNK_BYTES, total: APK_CHUNK_BYTES + 17 }, { phase: 'uploading', sent: APK_CHUNK_BYTES + 17, total: APK_CHUNK_BYTES + 17 }, { phase: 'installing' }]);
+  });
+
+  test('не отправляет commit, если область сменилась в обработчике installing', async () => {
+    let active = true;
+    const fake = fakeHost(request => request.path === '/apk/start' ? { id: 'job' } : request.path === '/apk/chunk' ? { offset: 1 } : { ok: true });
+    expect(await installApk(fake.host, new Blob(['x']), target, () => active, progress => {
+      if (progress.phase === 'installing') active = false;
+    })).toBe('abandoned');
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/cancel']);
+  });
+
+  test('отклоняет размер и неверное подтверждение смещения, отменяет загрузку', async () => {
+    const fake = fakeHost(request => request.path === '/apk/start' ? { id: 'job' } : request.path === '/apk/chunk' ? { offset: 0 } : { ok: true });
+    await expect(installApk(fake.host, new Blob(), target, current, () => {})).rejects.toThrow('Invalid APK');
+    await expect(installApk(fake.host, { size: APK_MAX_BYTES + 1 } as Blob, target, current, () => {})).rejects.toThrow('Invalid APK');
+    await expect(installApk(fake.host, new Blob(['x']), target, current, () => {})).rejects.toThrow('Could not upload APK.');
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/cancel']);
+  });
+
+  test('при смене области после загрузки отменяет job без commit', async () => {
+    let active = true;
+    const fake = fakeHost(request => {
+      if (request.path === '/apk/start') return { id: 'job' };
+      if (request.path === '/apk/chunk') { active = false; return { offset: 1 }; }
+      return { ok: true };
+    });
+    expect(await installApk(fake.host, new Blob(['x']), target, () => active, () => {})).toBe('abandoned');
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/cancel']);
+  });
+
+  test('после потери ответа commit проверяет статус без повторной установки', async () => {
+    const fake = fakeHost(request => {
+      if (request.path === '/apk/start') return { id: 'job' };
+      if (request.path === '/apk/chunk') return { offset: 1 };
+      if (request.path === '/apk/commit') throw new Error('secret');
+      return { state: 'installed' };
+    });
+    expect(await installApk(fake.host, new Blob(['x']), target, current, () => {})).toBe('installed');
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit', '/apk/status']);
+  });
+
+  test('при HTTP 400 на commit сообщает об отклонении и отменяет загрузку без опроса', async () => {
+    const calls: Request[] = [];
+    const host = { serviceRequest: async (request: Request) => {
+      calls.push(request);
+      if (request.path === '/apk/commit') return { status: 400, body: '{"message":"secret"}' };
+      const body = request.path === '/apk/start' ? { id: 'job' } : request.path === '/apk/chunk' ? { offset: 1 } : { ok: true };
+      return { status: 200, body: JSON.stringify(body) };
+    } } as Pick<HostClient, 'serviceRequest'>;
+    await expect(installApk(host, new Blob(['x']), target, current, () => {})).rejects.toThrow('APK was invalid or rejected by ADB Hub.');
+    expect(calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit', '/apk/cancel']);
+  });
+
+  test('отличает подтверждённую ошибку установки от неизвестного результата', async () => {
+    const fake = fakeHost(request => {
+      if (request.path === '/apk/start') return { id: 'job' };
+      if (request.path === '/apk/chunk') return { offset: 1 };
+      if (request.path === '/apk/commit') return { state: 'installing' };
+      return { state: 'failed', message: 'secret' };
+    });
+    await expect(installApk(fake.host, new Blob(['x']), target, current, () => {})).rejects.toThrow('APK installation failed.');
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit', '/apk/status']);
+  });
+
+  test('после commit не отменяет установку при смене области', async () => {
+    let active = true;
+    const fake = fakeHost(request => {
+      if (request.path === '/apk/start') return { id: 'job' };
+      if (request.path === '/apk/chunk') return { offset: 1 };
+      active = false;
+      return { state: 'installing' };
+    });
+    expect(await installApk(fake.host, new Blob(['x']), target, () => active, () => {})).toBe('abandoned');
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit']);
+  });
+});
