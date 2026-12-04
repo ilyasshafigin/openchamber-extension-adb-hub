@@ -911,6 +911,27 @@ class Controller {
   async devices() {
     return this.parseDevices(await this.commands.run(["devices", "-l"]));
   }
+  async recoverAdb(action) {
+    if (action === "reconnect-offline") {
+      try {
+        await this.commands.run(["reconnect", "offline"]);
+      } catch {
+        throw new SafeError("Could not reconnect offline devices.");
+      }
+      return;
+    }
+    let file;
+    try {
+      ({ file } = await this.commands.runSelected(["kill-server"]));
+    } catch {
+      throw new SafeError("Could not stop the ADB server.");
+    }
+    try {
+      await this.commands.run(["start-server"], file);
+    } catch {
+      throw new SafeError("ADB server stopped, but could not be started.");
+    }
+  }
   async ready(deviceSerial) {
     const { file, output } = await this.commands.runSelected(["devices", "-l"]);
     if (!this.parseDevices(output).some((device) => device.serial === deviceSerial && device.state === "device"))
@@ -1792,6 +1813,7 @@ function createAdbHubServer(options) {
   if (!options.token)
     throw new SafeError("Service token is not configured.");
   const controller = new Controller(options.executor);
+  let recovering = false;
   const screenshotClipboard = options.screenshotClipboard ?? new ScreenshotClipboard;
   const packagesChanged = () => {
     Promise.resolve().then(() => options.emit(PACKAGES_CHANGED)).catch(() => {});
@@ -1821,6 +1843,8 @@ function createAdbHubServer(options) {
         return;
       }
       if (req.method === "GET" && url.pathname === "/devices") {
+        if (recovering)
+          throw new SafeError("ADB recovery is in progress.");
         reply(200, { devices: await controller.devices() });
         return;
       }
@@ -1852,7 +1876,7 @@ function createAdbHubServer(options) {
         reply(200, logcat.snapshot());
         return;
       }
-      if (req.method !== "POST" || !["/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) {
+      if (req.method !== "POST" || !["/adb/restart-server", "/adb/reconnect-offline", "/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) {
         reply(404, { message: "Route not found." });
         req.resume();
         return;
@@ -1878,6 +1902,22 @@ function createAdbHubServer(options) {
         body = parsed;
       } catch {
         throw new SafeError("Invalid JSON object.");
+      }
+      if (url.pathname === "/adb/restart-server" || url.pathname === "/adb/reconnect-offline") {
+        if (Object.keys(body).length)
+          throw new SafeError("Expected an empty object.");
+        if (recovering)
+          throw new SafeError("ADB recovery is in progress.");
+        if (url.pathname === "/adb/restart-server")
+          res.setTimeout(18000);
+        recovering = true;
+        try {
+          await controller.recoverAdb(url.pathname === "/adb/restart-server" ? "restart-server" : "reconnect-offline");
+        } finally {
+          recovering = false;
+        }
+        reply(200, { ok: true });
+        return;
       }
       if (url.pathname === "/logcat/start") {
         reply(200, await logcat.start({ serial: body.serial, packageName: body.packageName }));

@@ -11,6 +11,7 @@ export interface Target {
 
 export type DestructiveAction = 'clear-data' | 'uninstall';
 export type Action = 'launch' | 'stop' | 'restart' | DestructiveAction;
+export type AdbRecovery = 'restart-server' | 'reconnect-offline';
 
 export interface ActionConfirmation {
   action: DestructiveAction;

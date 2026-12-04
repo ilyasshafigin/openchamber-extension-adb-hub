@@ -13,7 +13,7 @@ const projects: GuestProjectsSnapshot = { kind: 'projects', state: 'ready', proj
 const market = { serial: 'phone', packageName: 'com.example.market' };
 const finance = { serial: 'emu', packageName: 'com.example.finance' };
 
-function setup(overrides: { onProjects?: ConstructorParameters<typeof HubModel>[0]['onProjects']; readFile?: ConstructorParameters<typeof HubModel>[0]['readFile']; projectWaitMs?: number; actionError?: string; deepLinkError?: string; actionTarget?: () => Promise<unknown>; appDetails?: () => Promise<unknown>; permissions?: () => Promise<unknown>; permissionSettingsError?: string; permissionChangeError?: string } = {}) {
+function setup(overrides: { onProjects?: ConstructorParameters<typeof HubModel>[0]['onProjects']; readFile?: ConstructorParameters<typeof HubModel>[0]['readFile']; projectWaitMs?: number; actionError?: string; deepLinkError?: string; actionTarget?: () => Promise<unknown>; appDetails?: () => Promise<unknown>; permissions?: () => Promise<unknown>; permissionSettingsError?: string; permissionChangeError?: string; recovery?: () => Promise<void> } = {}) {
   const persisted = new Map<string, JsonValue>();
   const actions: unknown[] = [];
   const toasts: ToastRequest[] = [];
@@ -42,6 +42,10 @@ function setup(overrides: { onProjects?: ConstructorParameters<typeof HubModel>[
       },
       async serviceRequest(request: GuestRequest) {
         requests.push(request);
+        if (request.path.startsWith('/adb/')) {
+          try { await overrides.recovery?.(); }
+          catch (error) { return { status: 400, body: JSON.stringify({ message: (error as Error).message }) }; }
+        }
         if (request.path === '/app-details') {
           try { return { status: 200, body: JSON.stringify(await overrides.appDetails?.()) }; }
           catch (error) { return { status: 400, body: JSON.stringify({ message: (error as Error).message }) }; }
@@ -141,6 +145,87 @@ test('reports command success through the host without an inline notice', async 
   await hub.model.run('launch');
   expect(env.toasts).toEqual([{ kind: 'success', message: `Launched ${market.packageName}.` }]);
   expect(hub.state().notice).toBeNull();
+});
+
+test('recovery preserves selection, suppresses duplicate discovery, and refreshes after success', async () => {
+  const deferred = Promise.withResolvers<void>();
+  const env = setup({ recovery: () => deferred.promise });
+  env.persisted.set('target:market', market);
+  const hub = env.fixture('/projects/market');
+  await when(hub.model, state => state.targetAvailable);
+  const before = env.requests.length;
+  const pending = hub.model.recoverAdb('restart-server');
+  expect(hub.state().adbRecovery).toBe('restart-server');
+  expect(hub.state().targetAvailable).toBe(false);
+  await hub.model.refresh();
+  await hub.model.recoverAdb('reconnect-offline');
+  expect(env.requests.slice(before)).toEqual([{ method: 'POST', path: '/adb/restart-server', body: '{}' }]);
+  deferred.resolve();
+  await pending;
+  expect(hub.state().adbRecovery).toBeNull();
+  expect(hub.state().targetAvailable).toBe(true);
+  expect(hub.state().target).toEqual(market);
+  expect(env.persisted.get('target:market')).toEqual(market);
+  expect(env.requests.slice(before).map(request => request.path)).toEqual(['/adb/restart-server', '/devices', '/packages']);
+});
+
+test('partial recovery failure leaves target unavailable and keeps the saved selection', async () => {
+  const env = setup({ recovery: async () => { throw new Error('ADB server stopped, but could not be started.'); } });
+  env.persisted.set('target:market', market);
+  const hub = env.fixture('/projects/market');
+  await when(hub.model, state => state.targetAvailable);
+  const before = env.requests.length;
+  await hub.model.recoverAdb('restart-server');
+  expect(hub.state().notice?.text).toBe('ADB server stopped, but could not be started.');
+  expect(hub.state().targetAvailable).toBe(false);
+  expect(hub.state().target).toEqual(market);
+  expect(env.persisted.get('target:market')).toEqual(market);
+  expect(env.requests.slice(before).map(request => request.path)).toEqual(['/adb/restart-server']);
+});
+
+test('recovery works without a target or devices', async () => {
+  const env = setup();
+  env.setDevices([]);
+  const hub = env.fixture('/projects/market');
+  await when(hub.model, state => env.requests.some(request => request.path === '/devices') && !state.loadingDevices);
+  await hub.model.recoverAdb('restart-server');
+  expect(env.requests.some(request => request.path === '/adb/restart-server')).toBe(true);
+  expect(hub.state().target).toBeNull();
+  expect(hub.state().devices).toEqual([]);
+});
+
+test('recovery stays busy across project changes and rescans the new project', async () => {
+  const deferred = Promise.withResolvers<void>();
+  const env = setup({ recovery: () => deferred.promise });
+  env.persisted.set('target:market', market);
+  env.persisted.set('target:finance', finance);
+  const hub = env.fixture('/projects/market');
+  await when(hub.model, state => state.targetAvailable);
+  const pending = hub.model.recoverAdb('reconnect-offline');
+  hub.switchTo('/projects/finance');
+  await when(hub.model, state => state.project?.id === 'finance' && state.target?.serial === 'emu');
+  expect(hub.state().adbRecovery).toBe('reconnect-offline');
+  deferred.resolve();
+  await pending;
+  expect(hub.state().target).toEqual(finance);
+  expect(hub.state().targetAvailable).toBe(true);
+});
+
+test('reconnect retains offline devices while pending and rescans afterward', async () => {
+  const deferred = Promise.withResolvers<void>();
+  const env = setup({ recovery: () => deferred.promise });
+  const offline: Device = { serial: 'offline-phone', label: 'Offline phone', state: 'offline' };
+  env.setDevices([offline]);
+  const hub = env.fixture('/projects/market');
+  await when(hub.model, state => state.devices.some(device => device.state === 'offline') && !state.loadingDevices);
+  const pending = hub.model.recoverAdb('reconnect-offline');
+  expect(hub.state().adbRecovery).toBe('reconnect-offline');
+  expect(hub.state().devices).toEqual([offline]);
+  env.setDevices([]);
+  deferred.resolve();
+  await pending;
+  expect(hub.state().devices).toEqual([]);
+  expect(env.requests.slice(-2).map(request => request.path)).toEqual(['/adb/reconnect-offline', '/devices']);
 });
 
 test('destructive actions require an issued matching confirmation and retain storage preflight', async () => {

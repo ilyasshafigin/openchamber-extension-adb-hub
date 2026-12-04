@@ -1,4 +1,4 @@
-import type { Action, AppDetails, Device, PermissionSnapshot, Target } from "../shared/protocol";
+import type { Action, AdbRecovery, AppDetails, Device, PermissionSnapshot, Target } from "../shared/protocol";
 import { isUnsupportedComponentsOption, parseAppDetails } from "./app-details";
 import { Commands, SafeError, type Executor } from "./executor";
 import { isPermissionName, parsePermissions } from "./permissions-parser";
@@ -50,6 +50,18 @@ export class Controller {
   }
   async devices(): Promise<Device[]> {
     return this.parseDevices(await this.commands.run(["devices", "-l"]));
+  }
+  async recoverAdb(action: AdbRecovery): Promise<void> {
+    if (action === "reconnect-offline") {
+      try { await this.commands.run(["reconnect", "offline"]); }
+      catch { throw new SafeError("Could not reconnect offline devices."); }
+      return;
+    }
+    let file: string;
+    try { ({ file } = await this.commands.runSelected(["kill-server"])); }
+    catch { throw new SafeError("Could not stop the ADB server."); }
+    try { await this.commands.run(["start-server"], file); }
+    catch { throw new SafeError("ADB server stopped, but could not be started."); }
   }
   private async ready(deviceSerial: string) {
     const { file, output } = await this.commands.runSelected(["devices", "-l"]);

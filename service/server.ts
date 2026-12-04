@@ -25,6 +25,7 @@ export function createAdbHubServer(options: {
 }) {
   if (!options.token) throw new SafeError("Service token is not configured.");
   const controller = new Controller(options.executor);
+  let recovering = false;
   const screenshotClipboard = options.screenshotClipboard ?? new ScreenshotClipboard();
   const packagesChanged = () => { void Promise.resolve().then(() => options.emit(PACKAGES_CHANGED)).catch(() => {}); };
   const installer = new ApkInstaller({
@@ -41,7 +42,10 @@ export function createAdbHubServer(options: {
     try {
       const url = new URL(req.url ?? "/", "http://127.0.0.1");
       if (req.method === "GET" && url.pathname === "/health") { reply(200, {}); return; }
-      if (req.method === "GET" && url.pathname === "/devices") { reply(200, { devices: await controller.devices() }); return; }
+      if (req.method === "GET" && url.pathname === "/devices") {
+        if (recovering) throw new SafeError("ADB recovery is in progress.");
+        reply(200, { devices: await controller.devices() }); return;
+      }
       if (req.method === "GET" && url.pathname === "/packages") { reply(200, { packages: await controller.packages(url.searchParams.get("serial")) }); return; }
       if (req.method === "GET" && url.pathname === "/action-target") {
         reply(200, await controller.actionTarget({ serial: url.searchParams.get("serial"), packageName: url.searchParams.get("packageName") })); return;
@@ -55,7 +59,7 @@ export function createAdbHubServer(options: {
       if (req.method === "GET" && url.pathname === "/apk/target") { reply(200, await installer.target(url.searchParams.get("serial"))); return; }
       if (req.method === "GET" && url.pathname === "/apk/status") { reply(200, installer.status(url.searchParams.get("id"))); return; }
       if (req.method === "GET" && url.pathname === "/logcat/state") { reply(200, logcat.snapshot()); return; }
-      if (req.method !== "POST" || !["/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) { reply(404, { message: "Route not found." }); req.resume(); return; }
+      if (req.method !== "POST" || !["/adb/restart-server", "/adb/reconnect-offline", "/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) { reply(404, { message: "Route not found." }); req.resume(); return; }
       const chunks: Buffer[] = [];
       let bytes = 0;
       const bodyLimit = url.pathname === "/apk/chunk" ? 64_000 : 8192;
@@ -71,6 +75,15 @@ export function createAdbHubServer(options: {
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
         body = parsed as Record<string, unknown>;
       } catch { throw new SafeError("Invalid JSON object."); }
+      if (url.pathname === "/adb/restart-server" || url.pathname === "/adb/reconnect-offline") {
+        if (Object.keys(body).length) throw new SafeError("Expected an empty object.");
+        if (recovering) throw new SafeError("ADB recovery is in progress.");
+        if (url.pathname === "/adb/restart-server") res.setTimeout(18_000);
+        recovering = true;
+        try { await controller.recoverAdb(url.pathname === "/adb/restart-server" ? "restart-server" : "reconnect-offline"); }
+        finally { recovering = false; }
+        reply(200, { ok: true }); return;
+      }
       if (url.pathname === "/logcat/start") { reply(200, await logcat.start({ serial: body.serial, packageName: body.packageName })); return; }
       if (url.pathname === "/logcat/stop") { reply(200, await logcat.stop(captureIdentity(body))); return; }
       if (url.pathname === "/logcat/clear") { reply(200, logcat.clear(captureIdentity(body))); return; }

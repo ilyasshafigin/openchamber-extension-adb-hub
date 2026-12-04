@@ -35,9 +35,15 @@ p { margin: 0; }
 .picker { margin-top: 25px; }
 .section-heading { margin-bottom: 12px; }
 .section-heading p { margin-top: 4px; color: var(--oc-muted); font-size: 12px; line-height: 1.4; }
+.picker .section-heading { flex-wrap: wrap; }
+.picker-heading-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.recovery-confirmation { margin: 0 0 12px; }
 .picker-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 .picker-column { min-width: 0; padding: 12px; border: 1px solid var(--oc-border); border-radius: 9px; }
 .picker-column .section-label { display: block; margin-bottom: 9px; }
+.device-recovery { margin-bottom: 10px; }
+.device-recovery-hint { margin-top: 5px; color: var(--oc-muted); font-size: 11px; line-height: 1.4; }
+.device-authorization-hint { margin: 0 0 9px; }
 .search { margin-bottom: 8px; }
 .search input { min-width: 0; }
 .options { display: flex; flex-direction: column; gap: 2px; max-height: 230px; overflow-y: auto; }

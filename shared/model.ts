@@ -1,5 +1,5 @@
 import { HostRequestError, type GuestProject, type GuestProjectsSnapshot, type GuestRequest, type HostClient, type ToastRequest } from '@openchamber/sdk';
-import { PACKAGES_CHANGED, PROJECT_APPS_CHANGED, SELECTION_CHANGED, type Action, type ActionConfirmation, type AppDetails, type DestructiveAction, type Device, type PermissionChange, type PermissionSnapshot, type Target } from './protocol';
+import { PACKAGES_CHANGED, PROJECT_APPS_CHANGED, SELECTION_CHANGED, type Action, type ActionConfirmation, type AdbRecovery, type AppDetails, type DestructiveAction, type Device, type PermissionChange, type PermissionSnapshot, type Target } from './protocol';
 import { parseProjectApps, type ProjectApp } from './project-apps';
 
 type Host = Pick<HostClient, 'onReady' | 'onDirectory' | 'onProjects' | 'listProjects' | 'listWorktrees' | 'onServiceEvent' | 'storage' | 'serviceRequest' | 'toast' | 'readFile'>;
@@ -18,6 +18,7 @@ export interface HubState {
   loadingPackages: boolean;
   saving: boolean;
   running: Action | 'deep-link' | 'permission-settings' | 'permission-change' | null;
+  adbRecovery: AdbRecovery | null;
   notice: Notice | null;
   targetAvailable: boolean;
 }
@@ -25,7 +26,7 @@ export interface HubState {
 const storageScope = { scope: 'device' } as const;
 const initialState = (): HubState => ({
   project: null, projectLoading: true, projectApps: [], projectAppsError: null, devices: [], packages: [], packageInventoryReady: false, target: null, selectedSerial: null,
-  loadingDevices: false, loadingPackages: false, saving: false, running: null, notice: null, targetAvailable: false,
+  loadingDevices: false, loadingPackages: false, saving: false, running: null, adbRecovery: null, notice: null, targetAvailable: false,
 });
 const storageKey = (id: string) => `target:${id}`;
 const directoryKey = (directory: string) => directory.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
@@ -49,6 +50,7 @@ export class HubModel {
   private resolution = 0;
   private storageRead = 0;
   private packageRead = 0;
+  private discoveryRead = 0;
   private projectAppsRead = 0;
   private targetVersion = 0;
   private confirmations = new WeakMap<ActionConfirmation, { context: number; action: DestructiveAction; projectId: string; target: Target; userId: number }>();
@@ -114,7 +116,7 @@ export class HubModel {
     if (next === this.directory) return;
     this.directory = next;
     this.context++;
-    this.update({ ...initialState(), projectLoading: next !== null });
+    this.update({ ...initialState(), adbRecovery: this.state.adbRecovery, projectLoading: next !== null });
     this.observeProjects();
     void this.resolveProject();
   }
@@ -191,6 +193,7 @@ export class HubModel {
   }
 
   async refresh(reloadProjectApps = true): Promise<void> {
+    if (this.state.adbRecovery) return;
     if (!this.state.project) {
       if (!this.directory || this.state.projectLoading) return;
       this.update({ projectLoading: true, notice: null });
@@ -209,26 +212,44 @@ export class HubModel {
     if (reloadProjectApps) void this.reloadProjectApps();
     if (!this.deviceStorage || this.state.loadingDevices || this.state.saving) return;
     const { context } = this;
+    const discovery = ++this.discoveryRead;
     this.packageRead++;
     this.update({ loadingDevices: true, loadingPackages: false, packages: [], packageInventoryReady: false, targetAvailable: false, notice: null });
     try {
       const response = await this.request({ method: 'GET', path: '/devices' });
-      if (context !== this.context) return;
+      if (context !== this.context || discovery !== this.discoveryRead) return;
       const devices = response.devices as Device[];
       const available = devices.filter(device => device.state === 'device');
       const selectedSerial = this.state.selectedSerial ?? this.state.target?.serial ?? (available.length === 1 ? available[0].serial : null);
       this.update({ devices, selectedSerial, loadingDevices: false });
       const target = this.state.target;
       if (selectedSerial && online(devices, selectedSerial)) await this.loadPackages(selectedSerial);
-      if (context === this.context && target && target.serial !== selectedSerial && online(devices, target.serial)) {
+      if (context === this.context && discovery === this.discoveryRead && target && target.serial !== selectedSerial && online(devices, target.serial)) {
         const response = await this.request({ method: 'GET', path: '/packages', query: { serial: target.serial } });
-        if (context === this.context && sameTarget(this.state.target, target)) {
+        if (context === this.context && discovery === this.discoveryRead && sameTarget(this.state.target, target)) {
           this.update({ targetAvailable: (response.packages as string[]).includes(target.packageName) });
         }
       }
     } catch (error) {
-      if (context === this.context) this.fail(error, this.state.loadingDevices ? { devices: [], loadingDevices: false } : {});
+      if (context === this.context && discovery === this.discoveryRead) this.fail(error, this.state.loadingDevices ? { devices: [], loadingDevices: false } : {});
     }
+  }
+
+  async recoverAdb(action: AdbRecovery): Promise<void> {
+    if ((action !== 'restart-server' && action !== 'reconnect-offline') || this.state.adbRecovery || this.state.loadingDevices || this.state.loadingPackages || this.state.saving || this.state.running || this.state.projectLoading) return;
+    this.discoveryRead++;
+    this.packageRead++;
+    this.update({ adbRecovery: action, packages: [], packageInventoryReady: false, targetAvailable: false, notice: null });
+    let success = false;
+    try {
+      await this.request({ method: 'POST', path: `/adb/${action}`, body: '{}' });
+      success = true;
+    } catch (error) {
+      this.fail(error, { devices: [] });
+    } finally {
+      this.update({ adbRecovery: null });
+    }
+    if (success) await this.refresh();
   }
 
   async selectDevice(serial: string): Promise<void> {

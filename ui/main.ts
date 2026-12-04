@@ -2,7 +2,7 @@ import { connectHost } from '@openchamber/sdk';
 import { applyHostReady, mountBanner, mountButton, mountSearchField } from '@openchamber/sdk/ui';
 import { HubModel } from '../shared/model';
 import type { HubState } from '../shared/model';
-import type { Action, ActionConfirmation, DestructiveAction, PermissionSnapshot, PermissionChange, AppDetails } from '../shared/protocol';
+import type { Action, ActionConfirmation, DestructiveAction, PermissionSnapshot, PermissionChange, AppDetails, AdbRecovery } from '../shared/protocol';
 import { mountProjectPopover } from './project-popover';
 import { LogcatView } from './logcat';
 import { DeviceToolsView } from './device-tools';
@@ -26,6 +26,7 @@ let logcat: LogcatView | null = null;
 let deviceTools: DeviceToolsView | null = null;
 let deviceStorage = false;
 let confirmation: ActionConfirmation | null = null;
+let restartConfirmation = false;
 let preparing = false;
 let confirmationVersion = 0;
 let rawDirectory: string | null = null;
@@ -133,7 +134,7 @@ function closeDeviceTools(): void {
 function openDeviceTools(): void {
   const current = state;
   const serial = current?.selectedSerial;
-  if (!current?.project || current.projectLoading || !serial || current.loadingDevices || !current.devices.some((item) => item.serial === serial && item.state === 'device')) return;
+  if (!current?.project || current.projectLoading || !serial || current.loadingDevices || current.adbRecovery || !current.devices.some((item) => item.serial === serial && item.state === 'device')) return;
   resetConfirmation();
   const version = contextVersion;
   const project = current.project.id;
@@ -167,7 +168,7 @@ function resetConfirmation(): void {
 }
 
 function allowed(current: HubState | null): boolean {
-  return !!current?.project && !!current.target && current.targetAvailable && !current.projectLoading && !current.loadingDevices && !current.loadingPackages && !current.saving && !current.running;
+  return !!current?.project && !!current.target && current.targetAvailable && !current.projectLoading && !current.loadingDevices && !current.loadingPackages && !current.saving && !current.running && (surface === 'status' || !current.adbRecovery);
 }
 
 function matchesConfirmation(value: ActionConfirmation, current: HubState | null): boolean {
@@ -185,6 +186,7 @@ function focusPermissionAction(name: string): void {
 
 function prepare(action: DestructiveAction): void {
   if (preparing || !allowed(state)) return;
+  restartConfirmation = false;
   const version = ++confirmationVersion;
   preparing = true;
   render();
@@ -226,6 +228,7 @@ function setDirectory(value: string | null): void {
     closePermissions();
     closeDeviceTools();
     resetConfirmation();
+    restartConfirmation = false;
     clearSearch();
     projectId = null;
     contextVersion++;
@@ -240,11 +243,11 @@ function element<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', 
   return node;
 }
 
-function button(parent: HTMLElement, label: string, onClick: () => void, disabled = false, loading = false, primary = false): void {
+function button(parent: HTMLElement, label: string, onClick: () => void, disabled = false, loading = false, variant: 'default' | 'outline' | 'destructive' = 'outline'): void {
   const root = element('div');
   root.dataset.focusKey = `button:${label}`;
   parent.append(root);
-  mountButton(root, { label, onClick, disabled, loading, size: 'sm', variant: primary ? 'default' : 'outline' });
+  mountButton(root, { label, onClick, disabled, loading, size: 'sm', variant });
 }
 
 function invoke(action: () => Promise<void>): void {
@@ -302,6 +305,10 @@ function empty(parent: HTMLElement, text: string): void {
   parent.append(element('p', 'empty', text));
 }
 
+function recoveryBlocked(current: HubState | null): boolean {
+  return !current || !!current.adbRecovery || current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running || preparing || !!confirmation;
+}
+
 function picker(parent: HTMLElement, current: HubState): void {
   const wrapper = element('section', 'picker');
   wrapper.setAttribute('aria-label', 'Choose target');
@@ -310,11 +317,45 @@ function picker(parent: HTMLElement, current: HubState): void {
   label.append(element('h2', '', 'Choose a target'));
   label.append(element('p', '', 'Choose a device, then an installed app.'));
   heading.append(label);
-  button(heading, 'Refresh', () => invoke(() => model.refresh()), current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running, current.loadingDevices);
+  const recoveryBusy = !!current.adbRecovery;
+  const blockedRecovery = recoveryBlocked(current);
+  const headingActions = element('div', 'picker-heading-actions');
+  button(headingActions, 'Refresh', () => invoke(() => model.refresh()), current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running || recoveryBusy, current.loadingDevices);
+  button(headingActions, 'Restart ADB server', () => {
+    if (recoveryBlocked(state)) return;
+    restartConfirmation = true; render();
+    app.querySelector<HTMLElement>('.recovery-confirmation [data-focus-key="button:Cancel"] button')?.focus({ preventScroll: true });
+  }, blockedRecovery || restartConfirmation, current.adbRecovery === 'restart-server', 'destructive');
+  heading.append(headingActions);
   wrapper.append(heading);
+  if (restartConfirmation) {
+    const box = element('section', 'confirmation recovery-confirmation');
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-label', 'Confirm ADB server restart');
+    box.append(element('h2', '', 'Restart ADB server?'));
+    box.append(element('p', 'confirmation-hint', 'This restarts the ADB server on this host and may interrupt Logcat and other ADB tasks, including tasks outside OpenChamber.'));
+    const buttons = element('div', 'confirmation-buttons');
+    button(buttons, 'Cancel', cancelRestart);
+    const confirmRoot = element('div'); confirmRoot.dataset.focusKey = 'button:Confirm ADB restart'; buttons.append(confirmRoot);
+    mountButton(confirmRoot, { label: 'Restart ADB server', size: 'sm', variant: 'destructive', disabled: blockedRecovery, onClick: () => {
+      if (!restartConfirmation || recoveryBlocked(state)) return;
+      restartConfirmation = false;
+      recoverAdb('restart-server');
+    } });
+    box.append(buttons); wrapper.append(box);
+  }
   const grid = element('div', 'picker-grid');
   const devices = element('section', 'picker-column');
   devices.append(element('span', 'section-label', 'Device'));
+  if (current.devices.some((device) => device.state === 'offline')) {
+    const recovery = element('div', 'device-recovery');
+    button(recovery, 'Reconnect offline', () => recoverAdb('reconnect-offline'), blockedRecovery || restartConfirmation, current.adbRecovery === 'reconnect-offline');
+    recovery.append(element('p', 'device-recovery-hint', 'Retries connections to all offline and unauthorized devices.'));
+    devices.append(recovery);
+  }
+  if (current.devices.some((device) => device.state === 'unauthorized')) {
+    devices.append(element('p', 'device-recovery-hint device-authorization-hint', 'Confirm the USB debugging prompt on your device.'));
+  }
   search(devices, 'device');
   const deviceList = element('div', 'options');
   const query = deviceQuery.trim().toLocaleLowerCase();
@@ -327,7 +368,7 @@ function picker(parent: HTMLElement, current: HubState): void {
   else for (const device of filteredDevices) {
     const ready = device.state === 'device';
     const detail = `${device.serial}${ready ? '' : ` · ${device.state}`}`;
-    option(deviceList, device.label || device.serial, detail, current.selectedSerial === device.serial, !ready || current.saving || !!current.running, () => {
+    option(deviceList, device.label || device.serial, detail, current.selectedSerial === device.serial, !ready || current.saving || !!current.running || recoveryBusy, () => {
       packageQuery = '';
       invoke(() => model.selectDevice(device.serial));
     });
@@ -361,7 +402,7 @@ function picker(parent: HTMLElement, current: HubState): void {
       const status = available ? '' : inventoryReady ? 'Not installed' : !current.selectedSerial ? 'Choose a device' : current.loadingDevices || current.loadingPackages ? 'Checking…' : 'Availability unknown';
       const detail = `${app.applicationId}${status ? ` · ${status}` : ''}`;
       const selected = current.target?.serial === current.selectedSerial && current.target.packageName === app.applicationId;
-      option(packageList, app.label, detail, selected, !available || current.saving || !!current.running, () => selectPackage(app.applicationId));
+      option(packageList, app.label, detail, selected, !available || current.saving || !!current.running || recoveryBusy, () => selectPackage(app.applicationId));
     }
   }
   if (inventoryReady && filteredPackages.length) {
@@ -369,13 +410,13 @@ function picker(parent: HTMLElement, current: HubState): void {
     for (const name of filteredPackages) {
       const selected = current.target?.serial === current.selectedSerial && current.target.packageName === name;
       const row = element('div', 'installed-row');
-      option(row, name, '', selected, current.saving || !!current.running, () => selectPackage(name));
+      option(row, name, '', selected, current.saving || !!current.running || recoveryBusy, () => selectPackage(name));
       const add = element('button', 'add-project', 'Add');
       add.type = 'button'; add.setAttribute('aria-label', `Add ${name} to project`);
       add.title = popoversAvailable ? 'Add to project' : 'Add to project is unavailable on this host';
       add.dataset.addApp = name;
       add.dataset.focusKey = `add:${name}`;
-      add.disabled = !popoversAvailable || !rawDirectory || !current.project || current.projectLoading;
+      add.disabled = !popoversAvailable || !rawDirectory || !current.project || current.projectLoading || recoveryBusy;
       add.addEventListener('click', () => openAddPopover(add, name));
       row.append(add); packageList.append(row);
     }
@@ -392,6 +433,19 @@ function picker(parent: HTMLElement, current: HubState): void {
   grid.append(devices, packages);
   wrapper.append(grid);
   parent.append(wrapper);
+}
+
+function cancelRestart(): void {
+  restartConfirmation = false;
+  render();
+  app.querySelector<HTMLElement>('.picker-heading-actions [data-focus-key="button:Restart ADB server"] button')?.focus({ preventScroll: true });
+}
+
+function recoverAdb(action: AdbRecovery): void {
+  const current = state;
+  if (!current || recoveryBlocked(current)) return;
+  if (action === 'reconnect-offline' && !current.devices.some((device) => device.state === 'offline')) return;
+  invoke(() => model.recoverAdb(action));
 }
 
 const quickActions: { action: Action; label: string }[] = [{ action: 'launch', label: 'Launch' }, { action: 'stop', label: 'Force stop' }, { action: 'restart', label: 'Restart' }];
@@ -417,10 +471,10 @@ function target(parent: HTMLElement, current: HubState): void {
   parent.append(card);
   const actions = element('div', 'actions');
   card.append(element('div', 'section-label control-label', 'App control'));
-  const blocked = !current.project || !current.target || !current.targetAvailable || current.projectLoading || checking || current.saving || !!current.running;
-  for (const spec of quickActions) button(actions, spec.label, () => invoke(() => model.run(spec.action)), blocked, current.running === spec.action, spec.action === 'launch');
+  const blocked = !current.project || !current.target || !current.targetAvailable || current.projectLoading || checking || current.saving || !!current.running || !!current.adbRecovery;
+  for (const spec of quickActions) button(actions, spec.label, () => invoke(() => model.run(spec.action)), blocked, current.running === spec.action, spec.action === 'launch' ? 'default' : 'outline');
   const logcatAction = element('div', 'target-logcat');
-  button(logcatAction, 'Logcat', () => { resetConfirmation(); mode = 'logcat'; render(); });
+  button(logcatAction, 'Logcat', () => { resetConfirmation(); mode = 'logcat'; render(); }, !!current.adbRecovery);
   actions.append(logcatAction);
   card.append(actions);
   const data = element('section', 'app-data');
@@ -552,7 +606,7 @@ function appDetailsPage(parent: HTMLElement, current: HubState): void {
 
 function deviceToolsEntry(parent: HTMLElement, current: HubState): void {
   const device = current.devices.find((item) => item.serial === current.selectedSerial);
-  const enabled = !!current.project && !current.projectLoading && !current.loadingDevices && device?.state === 'device';
+  const enabled = !!current.project && !current.projectLoading && !current.loadingDevices && !current.adbRecovery && device?.state === 'device';
   const section = element('div', 'permissions-entry');
   const content = element('div', 'permissions-entry-copy');
   content.append(element('div', 'permissions-entry-title', 'Device tools'), element('div', 'permissions-entry-hint', enabled ? 'Screenshot and APK installation' : 'Choose an available device'));
@@ -725,7 +779,7 @@ function statusTarget(parent: HTMLElement, current: HubState): void {
     const target = now?.target;
     if (!now || !target || !allowed(now) || now.selectedSerial !== target.serial || !now.packageInventoryReady || now.loadingDevices || now.loadingPackages || !now.devices.some((item) => item.serial === target.serial && item.state === 'device') || !now.projectApps.some((item) => item.applicationId === target.packageName) || !now.packages.includes(target.packageName)) return;
     invoke(() => model.run(spec.action));
-  }, !!blocked, current.running === spec.action, spec.action === 'launch');
+  }, !!blocked, current.running === spec.action, spec.action === 'launch' ? 'default' : 'outline');
   parent.append(actions);
 }
 
@@ -804,6 +858,9 @@ function measure(): void {
 }
 
 app.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && restartConfirmation && surface !== 'status' && mode === 'target') {
+    event.preventDefault(); event.stopPropagation(); cancelRestart(); return;
+  }
   if (event.key === 'Escape' && permissionConfirmation && mode === 'permissions') {
     const name = permissionConfirmation.name;
     event.preventDefault(); event.stopPropagation(); permissionConfirmation = null; render(); focusPermissionAction(name); return;
@@ -831,7 +888,7 @@ host.onReady((ready) => {
   }
   setDirectory(ready.directory);
   popoversAvailable = ready.features?.popovers === true;
-  if (surface === 'status') { resetConfirmation(); closePermissions(); closeDeviceTools(); if (previousSurface !== 'status') clearAppDetails(); }
+  if (surface === 'status') { resetConfirmation(); restartConfirmation = false; closePermissions(); closeDeviceTools(); if (previousSurface !== 'status') clearAppDetails(); }
   deviceStorage = ready.features?.deviceStorage === true;
   if (surface === 'status' && logcat) { logcat.dispose(); logcat = null; mode = 'target'; }
   else logcat?.reconnect();
