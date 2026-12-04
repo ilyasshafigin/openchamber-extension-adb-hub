@@ -20,7 +20,7 @@
     "engines": { "openchamber": ">=2.8.0" },
     "id": "adb-hub",
     "name": "ADB Hub",
-    "icon": "smartphone",
+    "icon": "assets/icon.svg",
     "contributes": {
       "capabilities": ["sessions", "files"],
       "panel": { "entry": "ui/index.html" },
