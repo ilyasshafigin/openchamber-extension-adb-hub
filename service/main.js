@@ -217,6 +217,12 @@ var realExecutor = (file, args) => spawn(file, args, { shell: false, stdio: "pip
 class SafeError extends Error {
 }
 
+class AdbUnavailable extends SafeError {
+}
+
+class AdbTimeout extends SafeError {
+}
+
 class MissingAdb extends Error {
 }
 
@@ -229,7 +235,7 @@ class Commands {
     this.execute = execute;
     this.timeoutMs = timeoutMs;
   }
-  async runFile(file, args) {
+  async runFile(file, args, wifi) {
     let child;
     try {
       child = this.execute(file, args);
@@ -240,7 +246,7 @@ class Commands {
     }
     this.children.add(child);
     return new Promise((resolve, reject) => {
-      let stdout = "", stderr = "", bytes = 0, settled = false;
+      let stdout = "", stderr = "", bytes = 0, settled = false, stdinFailed = false;
       const finish = (error) => {
         if (settled)
           return;
@@ -256,7 +262,7 @@ class Commands {
         child.kill("SIGKILL");
         finish(error);
       };
-      const timer = setTimeout(() => stop(new SafeError("The adb command timed out.")), this.timeoutMs);
+      const timer = setTimeout(() => stop(wifi ? new AdbTimeout("The adb command timed out.") : new SafeError("The adb command timed out.")), this.timeoutMs);
       child.stdout.on("data", (chunk) => {
         bytes += chunk.length;
         if (bytes > 1e6)
@@ -269,12 +275,29 @@ class Commands {
       });
       child.on("error", (error) => finish(error.code === "ENOENT" ? new MissingAdb : new SafeError("Could not start adb.")));
       child.once("close", (code) => {
-        if (code !== 0 || /(?:^|\n)\s*(?:error\b|exception\b|security\s*exception\b|failure\b|unable to |activity not started|no activity found)/i.test(stdout + `
+        if (wifi && /(?:^|\n)\s*(?:adb:\s*)?(?:unknown|unrecognized) command\b/i.test(stdout + `
+` + stderr)) {
+          finish(new AdbUnavailable("This version of adb does not support the Wi-Fi command."));
+        } else if (stdinFailed || code !== 0 || /(?:^|\n)\s*(?:error\b|exception\b|security\s*exception\b|failure\b|unable to |activity not started|no activity found)/i.test(stdout + `
 ` + stderr)) {
           finish(new SafeError("The adb command failed."));
         } else
           finish();
       });
+      if (wifi?.code !== undefined) {
+        if (child.stdin) {
+          child.stdin.on("error", () => {
+            stdinFailed = true;
+          });
+          try {
+            child.stdin.end(`${wifi.code}
+`);
+          } catch {
+            stdinFailed = true;
+          }
+        } else
+          stdinFailed = true;
+      }
     });
   }
   async run(args, file) {
@@ -288,10 +311,13 @@ class Commands {
       throw new SafeError("Could not find adb.");
     }
   }
-  async runSelected(args) {
+  async runWifi(command, address, code) {
+    return (await this.runSelected([command, address], { code })).output;
+  }
+  async runSelected(args, wifi) {
     const file = this.executable;
     try {
-      return { file, output: await this.runFile(file, args) };
+      return { file, output: await this.runFile(file, args, wifi) };
     } catch (error) {
       if (!(error instanceof MissingAdb))
         throw error;
@@ -301,7 +327,7 @@ class Commands {
           continue;
         const candidate = join(root, "platform-tools", "adb");
         try {
-          const output = await this.runFile(candidate, args);
+          const output = await this.runFile(candidate, args, wifi);
           this.executable = candidate;
           return { file: candidate, output };
         } catch (next) {
@@ -309,6 +335,8 @@ class Commands {
             throw next;
         }
       }
+      if (wifi)
+        throw new AdbUnavailable("Could not find adb.");
       throw new SafeError("Could not find adb.");
     }
   }
@@ -609,6 +637,9 @@ class ApkInstaller {
   }
 }
 
+// service/controller.ts
+import { isIP } from "node:net";
+
 // service/app-details.ts
 var invalid = () => new SafeError("Could not read details for the selected package.");
 function isUnsupportedComponentsOption(output) {
@@ -885,6 +916,23 @@ function deepLinkUrl(value) {
   }
   return value;
 }
+function wifiEndpoint(value) {
+  if (value.length > 53)
+    return;
+  const match = /^(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.]+\]):(\d{1,5})$/.exec(value);
+  if (!match)
+    return;
+  const host = match[1], port = Number(match[2]);
+  if (port < 1 || port > 65535)
+    return;
+  if (host.startsWith("[")) {
+    if (isIP(host.slice(1, -1)) !== 6)
+      return;
+    return `${new URL(`http://${host}`).hostname}:${port}`;
+  }
+  if (isIP(host) === 4)
+    return `${host}:${port}`;
+}
 
 class Controller {
   commands;
@@ -910,6 +958,40 @@ class Controller {
   }
   async devices() {
     return this.parseDevices(await this.commands.run(["devices", "-l"]));
+  }
+  async wifiCommand(command, value, code) {
+    const address = typeof value === "string" ? wifiEndpoint(value) : undefined;
+    if (typeof value !== "string" || !address) {
+      throw new SafeError("Enter an IPv4 or bracketed IPv6 address with an explicit port (1–65535).");
+    }
+    const failed = () => new SafeError(command === "pair" ? "Could not pair. Check the pairing address and code, and make sure both devices are on the same network." : "Could not connect. Check the connection address and make sure Wireless debugging is enabled and both devices are on the same network.");
+    let output;
+    try {
+      output = await this.commands.runWifi(command, value, code);
+    } catch (error) {
+      if (error instanceof AdbUnavailable)
+        throw new SafeError("Install or update Android SDK Platform Tools on the OpenChamber host.");
+      if (error instanceof AdbTimeout)
+        throw new SafeError("The ADB Wi-Fi command timed out. Check the address and network, then try again.");
+      throw failed();
+    }
+    const result = output.split(/\r?\n/).filter((line) => line.length > 0).at(-1) ?? "";
+    const match = command === "pair" ? /^(?:Enter pairing code: )?Successfully paired to (\S+) \[guid=([A-Za-z0-9][A-Za-z0-9_.-]{0,254})\]$/.exec(result) : /^(?:already )?connected to (\S+)$/.exec(result);
+    if (!match || wifiEndpoint(match[1]) !== address)
+      throw failed();
+    return { serial: match[1], guid: match[2], failed };
+  }
+  async pairWifi(address, code) {
+    if (typeof code !== "string" || !/^\d{6}$/.test(code))
+      throw new SafeError("Enter the six-digit pairing code shown on Android.");
+    const { guid, failed } = await this.wifiCommand("pair", address, code);
+    if (!guid || guid === code)
+      throw failed();
+    return { guid };
+  }
+  async connectWifi(address) {
+    const { serial: serial2 } = await this.wifiCommand("connect", address);
+    return { serial: serial2 };
   }
   async recoverAdb(action) {
     if (action === "reconnect-offline") {
@@ -1814,6 +1896,7 @@ function createAdbHubServer(options) {
     throw new SafeError("Service token is not configured.");
   const controller = new Controller(options.executor);
   let recovering = false;
+  let wifiBusy = false;
   const screenshotClipboard = options.screenshotClipboard ?? new ScreenshotClipboard;
   const packagesChanged = () => {
     Promise.resolve().then(() => options.emit(PACKAGES_CHANGED)).catch(() => {});
@@ -1876,7 +1959,7 @@ function createAdbHubServer(options) {
         reply(200, logcat.snapshot());
         return;
       }
-      if (req.method !== "POST" || !["/adb/restart-server", "/adb/reconnect-offline", "/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) {
+      if (req.method !== "POST" || !["/adb/restart-server", "/adb/reconnect-offline", "/adb/wifi/pair", "/adb/wifi/connect", "/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) {
         reply(404, { message: "Route not found." });
         req.resume();
         return;
@@ -1908,6 +1991,8 @@ function createAdbHubServer(options) {
           throw new SafeError("Expected an empty object.");
         if (recovering)
           throw new SafeError("ADB recovery is in progress.");
+        if (wifiBusy)
+          throw new SafeError("An ADB Wi-Fi operation is in progress.");
         if (url.pathname === "/adb/restart-server")
           res.setTimeout(18000);
         recovering = true;
@@ -1917,6 +2002,19 @@ function createAdbHubServer(options) {
           recovering = false;
         }
         reply(200, { ok: true });
+        return;
+      }
+      if (url.pathname === "/adb/wifi/pair" || url.pathname === "/adb/wifi/connect") {
+        if (recovering)
+          throw new SafeError("ADB recovery is in progress.");
+        if (wifiBusy)
+          throw new SafeError("An ADB Wi-Fi operation is in progress.");
+        wifiBusy = true;
+        try {
+          reply(200, url.pathname === "/adb/wifi/pair" ? await controller.pairWifi(body.address, body.code) : await controller.connectWifi(body.address));
+        } finally {
+          wifiBusy = false;
+        }
         return;
       }
       if (url.pathname === "/logcat/start") {

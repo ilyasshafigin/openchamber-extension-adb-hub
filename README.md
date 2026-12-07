@@ -1,8 +1,8 @@
 # ADB Hub for OpenChamber
 
-[Русская версия](README.ru.md)
+[Русский](README.ru.md) | English
 
-ADB Hub lets you launch, force-stop, and restart Android apps, inspect app details and permissions, open links in a selected app, install APKs, capture screenshots, and view Logcat. It requires OpenChamber 2.8.0 or newer, Android Platform Tools (`adb`) on the OpenChamber host, and a device or emulator authorized for ADB.
+ADB Hub lets you launch, force-stop, and restart Android apps, inspect app details and permissions, open links in a selected app, install APKs, capture screenshots, and view Logcat. It requires OpenChamber 2.8.0 or newer, Android Platform Tools (`adb`) on the OpenChamber host, and an Android device or emulator. For Wi-Fi setup, see [Connect over Wi-Fi](#connect-over-wi-fi).
 
 ## Install
 
@@ -14,7 +14,7 @@ To install from a local checkout instead, add the extension directory—the fold
 
 If you are moving an existing ADB Hub installation, choose **Replace** for that extension and approve its permissions again.
 
-ADB commands run on the OpenChamber host, not on the device running the OpenChamber client. Connect the Android device or emulator to that host and authorize it for ADB. The service requests permission to execute `adb` and `osascript`; the latter is used to copy a captured PNG to the host computer's clipboard on macOS.
+ADB commands run on the OpenChamber host, not on the device running the OpenChamber client. The Android device or emulator must be reachable from that host and authorized for ADB. The service requests permission to execute `adb` and `osascript`; the latter is used to copy a captured PNG to the host computer's clipboard on macOS.
 
 ## Use ADB Hub
 
@@ -25,6 +25,20 @@ ADB commands run on the OpenChamber host, not on the device running the OpenCham
 - The main panel shows the app version and version code. **App details** lists the minimum and target SDK levels and the activities, services, receivers, and providers reported by Android. Older devices may not return a component list.
 - **Clear data** and **Uninstall** are separate from the launch controls. Before confirming, check the package, device, and Android user. Clearing data removes that app's data for the selected user; uninstalling removes the app and its data for that user. If the active Android user changes before confirmation, the action is rejected. Neither action changes the saved target, project configuration, or source of an active Logcat capture.
 - **Deep Links → Open in app** sends an HTTP(S) or custom-scheme link to the selected app. If that package cannot handle the link, ADB Hub reports a failure instead of opening another app. The link field is not saved.
+
+### Connect over Wi-Fi
+
+ADB Hub can pair and connect an Android device over Wi-Fi from the **Device** section of the main panel. Android Platform Tools (`adb`) still need to be installed on the OpenChamber host, but you do not need to run `adb` yourself or use a terminal or Android Studio.
+
+The phone must be reachable from the OpenChamber host. Being on the same network as a remote OpenChamber client is not enough if the phone cannot be reached from the host.
+
+For a new pairing on Android 11 or later:
+
+1. Enable **Wireless debugging** on the phone and choose **Pair device with pairing code**.
+2. In ADB Hub, select **Device → Connect over Wi-Fi**. Enter the pairing IP address and port shown by Android, along with the six-digit pairing code, then select **Pair with code**.
+3. After pairing, ADB on the OpenChamber host may connect to the phone automatically. If it does not, follow the manual connection steps below.
+
+If the phone did not connect automatically after pairing, or was paired earlier but was not discovered, select **Connect by address**, enter the IP address and port from the main **Wireless debugging** screen, and select **Connect**. This connection port is different from the pairing port. ADB handles automatic discovery and connection; it can fail, for example if the network blocks mDNS. Pairing or connecting here does not guarantee automatic reconnection later.
 
 <a href="assets/adb-hub.png"><img src="assets/adb-hub.png" width="540" alt="ADB Hub panel showing app controls and the device and app lists"></a>
 

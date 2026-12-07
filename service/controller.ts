@@ -1,6 +1,7 @@
+import { isIP } from "node:net";
 import type { Action, AdbRecovery, AppDetails, Device, PermissionSnapshot, Target } from "../shared/protocol";
 import { isUnsupportedComponentsOption, parseAppDetails } from "./app-details";
-import { Commands, SafeError, type Executor } from "./executor";
+import { AdbTimeout, AdbUnavailable, Commands, SafeError, type Executor } from "./executor";
 import { isPermissionName, parsePermissions } from "./permissions-parser";
 
 export function serial(value: unknown): string {
@@ -34,6 +35,19 @@ function deepLinkUrl(value: unknown): string {
   return value;
 }
 
+function wifiEndpoint(value: string): string | undefined {
+  if (value.length > 53) return;
+  const match = /^(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.]+\]):(\d{1,5})$/.exec(value);
+  if (!match) return;
+  const host = match[1]!, port = Number(match[2]);
+  if (port < 1 || port > 65535) return;
+  if (host.startsWith("[")) {
+    if (isIP(host.slice(1, -1)) !== 6) return;
+    return `${new URL(`http://${host}`).hostname}:${port}`;
+  }
+  if (isIP(host) === 4) return `${host}:${port}`;
+}
+
 export class Controller {
   private commands: Commands;
   constructor(executor: Executor) { this.commands = new Commands(executor); }
@@ -50,6 +64,39 @@ export class Controller {
   }
   async devices(): Promise<Device[]> {
     return this.parseDevices(await this.commands.run(["devices", "-l"]));
+  }
+  private async wifiCommand(command: "pair" | "connect", value: unknown, code?: string) {
+    const address = typeof value === "string" ? wifiEndpoint(value) : undefined;
+    if (typeof value !== "string" || !address) {
+      throw new SafeError("Enter an IPv4 or bracketed IPv6 address with an explicit port (1–65535).");
+    }
+    const failed = () => new SafeError(command === "pair"
+      ? "Could not pair. Check the pairing address and code, and make sure both devices are on the same network."
+      : "Could not connect. Check the connection address and make sure Wireless debugging is enabled and both devices are on the same network.");
+    let output: string;
+    try { output = await this.commands.runWifi(command, value, code); }
+    catch (error) {
+      if (error instanceof AdbUnavailable) throw new SafeError("Install or update Android SDK Platform Tools on the OpenChamber host.");
+      if (error instanceof AdbTimeout) throw new SafeError("The ADB Wi-Fi command timed out. Check the address and network, then try again.");
+      throw failed();
+    }
+    // adb pair can print its stdin prompt on the same line as the result.
+    const result = output.split(/\r?\n/).filter(line => line.length > 0).at(-1) ?? "";
+    const match = command === "pair"
+      ? /^(?:Enter pairing code: )?Successfully paired to (\S+) \[guid=([A-Za-z0-9][A-Za-z0-9_.-]{0,254})\]$/.exec(result)
+      : /^(?:already )?connected to (\S+)$/.exec(result);
+    if (!match || wifiEndpoint(match[1]!) !== address) throw failed();
+    return { serial: match[1]!, guid: match[2], failed };
+  }
+  async pairWifi(address: unknown, code: unknown): Promise<{ guid: string }> {
+    if (typeof code !== "string" || !/^\d{6}$/.test(code)) throw new SafeError("Enter the six-digit pairing code shown on Android.");
+    const { guid, failed } = await this.wifiCommand("pair", address, code);
+    if (!guid || guid === code) throw failed();
+    return { guid };
+  }
+  async connectWifi(address: unknown): Promise<{ serial: string }> {
+    const { serial } = await this.wifiCommand("connect", address);
+    return { serial };
   }
   async recoverAdb(action: AdbRecovery): Promise<void> {
     if (action === "reconnect-offline") {

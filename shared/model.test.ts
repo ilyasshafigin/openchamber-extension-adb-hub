@@ -147,6 +147,22 @@ test('reports command success through the host without an inline notice', async 
   expect(hub.state().notice).toBeNull();
 });
 
+test('Wi-Fi verification uses fresh discovery and does not reuse devices during recovery', async () => {
+  const deferred = Promise.withResolvers<void>();
+  const env = setup({ recovery: () => deferred.promise });
+  env.persisted.set('target:market', market);
+  const hub = env.fixture('/projects/market');
+  await when(hub.model, state => state.targetAvailable);
+  const devices = [{ serial: '192.0.2.1:5555', label: 'Wi-Fi', state: 'device' }];
+  env.setDevices(devices);
+  expect(await hub.model.refreshWifiDevices()).toEqual(devices);
+  expect(hub.state().selectedSerial).toBe('phone');
+  const pending = hub.model.recoverAdb('restart-server');
+  expect(await hub.model.refreshWifiDevices()).toBeNull();
+  deferred.resolve();
+  await pending;
+});
+
 test('recovery preserves selection, suppresses duplicate discovery, and refreshes after success', async () => {
   const deferred = Promise.withResolvers<void>();
   const env = setup({ recovery: () => deferred.promise });

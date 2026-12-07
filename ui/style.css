@@ -44,6 +44,11 @@ p { margin: 0; }
 .device-recovery { margin-bottom: 10px; }
 .device-recovery-hint { margin-top: 5px; color: var(--oc-muted); font-size: 11px; line-height: 1.4; }
 .device-authorization-hint { margin: 0 0 9px; }
+.wifi { margin-bottom: 10px; }
+.wifi-form { margin-top: 8px; }
+.wifi-field { display: block; margin-top: 8px; font-size: 12px; }
+.wifi-field input { display: block; margin-top: 4px; }
+.wifi-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
 .search { margin-bottom: 8px; }
 .search input { min-width: 0; }
 .options { display: flex; flex-direction: column; gap: 2px; max-height: 230px; overflow-y: auto; }

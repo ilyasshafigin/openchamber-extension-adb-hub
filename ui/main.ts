@@ -7,6 +7,7 @@ import { mountProjectPopover } from './project-popover';
 import { LogcatView } from './logcat';
 import { DeviceToolsView } from './device-tools';
 import { mountBackButton } from './back-button';
+import { runWifi, wifiResponseIdentity } from './wifi';
 
 const host = connectHost();
 const model = new HubModel(host);
@@ -49,6 +50,49 @@ let appDetails: AppDetails | null = null;
 let appDetailsKey: string | null = null;
 let appDetailsLoading = false;
 let appDetailsRequest = 0;
+let wifiOpen = false;
+let wifiKind: 'pair' | 'connect' = 'pair';
+let wifiAddress = '';
+let wifiCode = '';
+let wifiMessage = '';
+let wifiBusy = false;
+let wifiVersion = 0;
+
+function closeWifi(): void {
+  wifiVersion++;
+  wifiOpen = false; wifiAddress = ''; wifiCode = ''; wifiMessage = ''; wifiKind = 'pair';
+}
+
+function submitWifi(): void {
+  if (wifiBusy || recoveryBlocked(state) || restartConfirmation || !wifiOpen || surface !== 'panel' || mode !== 'target') return;
+  const kind = wifiKind;
+  const address = wifiAddress.trim();
+  const code = wifiCode;
+  wifiCode = '';
+  if (!address || (kind === 'pair' && !/^\d{6}$/.test(code))) {
+    wifiMessage = 'Enter an IP address and port' + (kind === 'pair' ? ' and a six-digit pairing code.' : '.');
+    render(); return;
+  }
+  const version = ++wifiVersion;
+  const context = contextVersion;
+  const project = state?.project?.id;
+  wifiBusy = true; wifiMessage = ''; render();
+  const current = () => wifiOpen && version === wifiVersion && contextVersion === context && state?.project?.id === project && surface === 'panel' && mode === 'target';
+  void runWifi(kind, async () => {
+    const response = await host.serviceRequest({ method: 'POST', path: `/adb/wifi/${kind}`, body: JSON.stringify(kind === 'pair' ? { address, code } : { address }) });
+    return wifiResponseIdentity(response.status, response.body, kind);
+  }, () => model.refreshWifiDevices(), current).then(outcome => {
+    if (!current() || outcome === 'stale') return;
+    if (typeof outcome === 'object') wifiMessage = outcome.error;
+    else if (outcome === 'connected') wifiMessage = 'Connected over Wi-Fi.';
+    else if (kind === 'pair' && (outcome === 'paired' || outcome === 'refresh-failed')) {
+      wifiMessage = 'Paired, not connected yet. Connect by address using the IP and port on the main Wireless debugging screen.';
+      wifiKind = 'connect'; wifiAddress = '';
+    } else if (outcome === 'refresh-failed') wifiMessage = 'Could not verify the connection. Refresh and try again.';
+    else if (outcome === 'not-connected') wifiMessage = 'Not connected yet. Check the address and try again.';
+    else wifiMessage = 'Could not complete the Wi-Fi request. Check the details and try again.';
+  }).finally(() => { wifiBusy = false; render(); });
+}
 
 function currentDetailsKey(current: HubState | null): string | null {
   if (!current?.project || !current.target) return null;
@@ -224,6 +268,7 @@ function setDirectory(value: string | null): void {
   rawDirectory = value;
   const next = value ? value.replace(/\\/g, '/').replace(/\/+$/, '') || '/' : null;
   if (directory !== undefined && directory !== next) {
+    closeWifi();
     clearAppDetails();
     closePermissions();
     closeDeviceTools();
@@ -306,7 +351,45 @@ function empty(parent: HTMLElement, text: string): void {
 }
 
 function recoveryBlocked(current: HubState | null): boolean {
-  return !current || !!current.adbRecovery || current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running || preparing || !!confirmation;
+  return !current || wifiBusy || !!current.adbRecovery || current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running || preparing || !!confirmation;
+}
+
+function wifiForm(parent: HTMLElement, current: HubState): void {
+  const box = element('div', 'wifi');
+  button(box, wifiOpen ? 'Close Wi-Fi' : 'Connect over Wi-Fi', () => {
+    if (wifiOpen) closeWifi(); else { wifiOpen = true; wifiMessage = ''; }
+    render();
+  }, !wifiOpen && (!current.project || recoveryBlocked(current) || restartConfirmation));
+  if (wifiOpen) {
+    const form = element('form', 'wifi-form');
+    form.append(element('p', 'device-recovery-hint', wifiKind === 'pair'
+      ? 'Android 11+: open Wireless debugging → Pair device with pairing code. Enter the pairing IP and port and six-digit code.'
+      : 'Enter the IP and port from the main Wireless debugging screen. This port differs from the pairing port.'));
+    form.append(element('p', 'device-recovery-hint', 'The phone must be on the same Wi-Fi network and reachable from the OpenChamber host, not just this client.'));
+    const field = (label: string, value: string, name: 'address' | 'code') => {
+      const wrapper = element('label', 'wifi-field', label);
+      const input = element('input', 'deep-links-input');
+      input.value = value; input.autocomplete = 'off'; input.dataset.wifiField = name;
+      input.placeholder = name === 'address' ? 'IP:port' : '000000';
+      if (name === 'code') { input.type = 'password'; input.inputMode = 'numeric'; input.maxLength = 6; }
+      input.disabled = wifiBusy;
+      input.addEventListener('input', () => { if (name === 'address') wifiAddress = input.value; else wifiCode = input.value; });
+      input.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitWifi(); } });
+      wrapper.append(input); form.append(wrapper);
+    };
+    field('IP address and port', wifiAddress, 'address');
+    if (wifiKind === 'pair') field('Pairing code', wifiCode, 'code');
+    const actions = element('div', 'wifi-actions');
+    button(actions, wifiKind === 'pair' ? 'Pair with code' : 'Connect', submitWifi, wifiBusy || recoveryBlocked(current) || restartConfirmation, wifiBusy, 'default');
+    button(actions, wifiKind === 'pair' ? 'Connect by address' : 'Pair with code instead', () => {
+      wifiKind = wifiKind === 'pair' ? 'connect' : 'pair'; wifiCode = ''; wifiAddress = ''; wifiMessage = ''; render();
+    }, wifiBusy);
+    form.append(actions);
+    if (wifiMessage) { const message = element('p', 'device-recovery-hint', wifiMessage); message.setAttribute('role', 'status'); form.append(message); }
+    form.addEventListener('submit', event => { event.preventDefault(); submitWifi(); });
+    box.append(form);
+  }
+  parent.append(box);
 }
 
 function picker(parent: HTMLElement, current: HubState): void {
@@ -320,7 +403,7 @@ function picker(parent: HTMLElement, current: HubState): void {
   const recoveryBusy = !!current.adbRecovery;
   const blockedRecovery = recoveryBlocked(current);
   const headingActions = element('div', 'picker-heading-actions');
-  button(headingActions, 'Refresh', () => invoke(() => model.refresh()), current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running || recoveryBusy, current.loadingDevices);
+  button(headingActions, 'Refresh', () => invoke(() => model.refresh()), wifiBusy || current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running || recoveryBusy, current.loadingDevices);
   button(headingActions, 'Restart ADB server', () => {
     if (recoveryBlocked(state)) return;
     restartConfirmation = true; render();
@@ -347,6 +430,7 @@ function picker(parent: HTMLElement, current: HubState): void {
   const grid = element('div', 'picker-grid');
   const devices = element('section', 'picker-column');
   devices.append(element('span', 'section-label', 'Device'));
+  wifiForm(devices, current);
   if (current.devices.some((device) => device.state === 'offline')) {
     const recovery = element('div', 'device-recovery');
     button(recovery, 'Reconnect offline', () => recoverAdb('reconnect-offline'), blockedRecovery || restartConfirmation, current.adbRecovery === 'reconnect-offline');
@@ -785,6 +869,7 @@ function statusTarget(parent: HTMLElement, current: HubState): void {
 
 function render(): void {
   if (!state) return;
+  if (wifiOpen && (surface !== 'panel' || mode !== 'target')) closeWifi();
   if (activePopover && !activePopover.anchor.isConnected) retirePopover();
   if (surface !== 'status' && mode === 'logcat') {
     if (!logcat) {
@@ -800,6 +885,7 @@ function render(): void {
   const focused = document.activeElement instanceof HTMLElement && app.contains(document.activeElement) ? document.activeElement : null;
   const active = focused instanceof HTMLInputElement ? focused : null;
   const searchKind = active?.closest<HTMLElement>('[data-search]')?.dataset.search;
+  const wifiField = active?.dataset.wifiField;
   const focusKey = focused?.closest<HTMLElement>('[data-focus-key]')?.dataset.focusKey;
   const selectionStart = active?.selectionStart ?? null;
   const selectionEnd = active?.selectionEnd ?? null;
@@ -829,7 +915,13 @@ function render(): void {
   if (!compact) { appDetailsEntry(page, current); permissionsEntry(page, current); deviceToolsEntry(page, current); deepLinks(page, current); picker(page, current); }
   if (activePopover) retirePopover();
   app.replaceChildren(page);
-  if (searchKind) {
+  if (wifiField) {
+    const next = app.querySelector<HTMLInputElement>(`[data-wifi-field="${wifiField}"]`);
+    if (next && !next.disabled) {
+      next.focus({ preventScroll: true });
+      if (selectionStart !== null && selectionEnd !== null) next.setSelectionRange(selectionStart, selectionEnd);
+    }
+  } else if (searchKind) {
     const next = app.querySelector<HTMLInputElement>(`[data-search="${searchKind}"] input`);
     if (next) {
       next.focus({ preventScroll: true });
@@ -882,6 +974,7 @@ host.onReady((ready) => {
   const previousSurface = surface;
   surface = ready.surface;
   if (surface === 'popover') {
+    if (wifiOpen) closeWifi();
     if (!childInitialized) { childInitialized = true; childDirectory = ready.directory; mountProjectPopover(host, app, ready); }
     else if (ready.directory !== childDirectory) void host.close().catch(() => {});
     return;
@@ -896,6 +989,7 @@ host.onReady((ready) => {
   if (!started) {
     started = true;
     model.subscribe((next) => {
+      if (state && state.project?.id !== next.project?.id && wifiOpen) closeWifi();
       if (mode === 'permissions' && !permissionTargetMatches(next)) closePermissions();
       if (state && (state.project?.id !== next.project?.id || state.target?.serial !== next.target?.serial || state.target?.packageName !== next.target?.packageName)) deepLinkDraft = '';
       if (confirmation && !matchesConfirmation(confirmation, next)) resetConfirmation();
@@ -905,7 +999,7 @@ host.onReady((ready) => {
         confirmedProjectId = next.project.id;
       }
       if (next.project && projectId !== next.project.id) {
-        if (projectId !== null) { clearSearch(); contextVersion++; }
+        if (projectId !== null) { closeWifi(); clearSearch(); contextVersion++; }
         projectId = next.project.id;
       }
       const sameContext = state?.project?.id === next.project?.id && state?.target?.serial === next.target?.serial && state?.target?.packageName === next.target?.packageName;

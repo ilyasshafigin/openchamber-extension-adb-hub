@@ -26,6 +26,7 @@ export function createAdbHubServer(options: {
   if (!options.token) throw new SafeError("Service token is not configured.");
   const controller = new Controller(options.executor);
   let recovering = false;
+  let wifiBusy = false;
   const screenshotClipboard = options.screenshotClipboard ?? new ScreenshotClipboard();
   const packagesChanged = () => { void Promise.resolve().then(() => options.emit(PACKAGES_CHANGED)).catch(() => {}); };
   const installer = new ApkInstaller({
@@ -59,7 +60,7 @@ export function createAdbHubServer(options: {
       if (req.method === "GET" && url.pathname === "/apk/target") { reply(200, await installer.target(url.searchParams.get("serial"))); return; }
       if (req.method === "GET" && url.pathname === "/apk/status") { reply(200, installer.status(url.searchParams.get("id"))); return; }
       if (req.method === "GET" && url.pathname === "/logcat/state") { reply(200, logcat.snapshot()); return; }
-      if (req.method !== "POST" || !["/adb/restart-server", "/adb/reconnect-offline", "/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) { reply(404, { message: "Route not found." }); req.resume(); return; }
+      if (req.method !== "POST" || !["/adb/restart-server", "/adb/reconnect-offline", "/adb/wifi/pair", "/adb/wifi/connect", "/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) { reply(404, { message: "Route not found." }); req.resume(); return; }
       const chunks: Buffer[] = [];
       let bytes = 0;
       const bodyLimit = url.pathname === "/apk/chunk" ? 64_000 : 8192;
@@ -78,11 +79,23 @@ export function createAdbHubServer(options: {
       if (url.pathname === "/adb/restart-server" || url.pathname === "/adb/reconnect-offline") {
         if (Object.keys(body).length) throw new SafeError("Expected an empty object.");
         if (recovering) throw new SafeError("ADB recovery is in progress.");
+        if (wifiBusy) throw new SafeError("An ADB Wi-Fi operation is in progress.");
         if (url.pathname === "/adb/restart-server") res.setTimeout(18_000);
         recovering = true;
         try { await controller.recoverAdb(url.pathname === "/adb/restart-server" ? "restart-server" : "reconnect-offline"); }
         finally { recovering = false; }
         reply(200, { ok: true }); return;
+      }
+      if (url.pathname === "/adb/wifi/pair" || url.pathname === "/adb/wifi/connect") {
+        if (recovering) throw new SafeError("ADB recovery is in progress.");
+        if (wifiBusy) throw new SafeError("An ADB Wi-Fi operation is in progress.");
+        wifiBusy = true;
+        try {
+          reply(200, url.pathname === "/adb/wifi/pair"
+            ? await controller.pairWifi(body.address, body.code)
+            : await controller.connectWifi(body.address));
+        } finally { wifiBusy = false; }
+        return;
       }
       if (url.pathname === "/logcat/start") { reply(200, await logcat.start({ serial: body.serial, packageName: body.packageName })); return; }
       if (url.pathname === "/logcat/stop") { reply(200, await logcat.stop(captureIdentity(body))); return; }

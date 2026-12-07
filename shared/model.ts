@@ -51,6 +51,7 @@ export class HubModel {
   private storageRead = 0;
   private packageRead = 0;
   private discoveryRead = 0;
+  private successfulDiscovery = 0;
   private projectAppsRead = 0;
   private targetVersion = 0;
   private confirmations = new WeakMap<ActionConfirmation, { context: number; action: DestructiveAction; projectId: string; target: Target; userId: number }>();
@@ -219,6 +220,7 @@ export class HubModel {
       const response = await this.request({ method: 'GET', path: '/devices' });
       if (context !== this.context || discovery !== this.discoveryRead) return;
       const devices = response.devices as Device[];
+      this.successfulDiscovery = discovery;
       const available = devices.filter(device => device.state === 'device');
       const selectedSerial = this.state.selectedSerial ?? this.state.target?.serial ?? (available.length === 1 ? available[0].serial : null);
       this.update({ devices, selectedSerial, loadingDevices: false });
@@ -233,6 +235,14 @@ export class HubModel {
     } catch (error) {
       if (context === this.context && discovery === this.discoveryRead) this.fail(error, this.state.loadingDevices ? { devices: [], loadingDevices: false } : {});
     }
+  }
+
+  async refreshWifiDevices(): Promise<Device[] | null> {
+    const context = this.context;
+    const previous = this.successfulDiscovery;
+    await this.refresh();
+    return context === this.context && this.successfulDiscovery !== previous && this.successfulDiscovery === this.discoveryRead
+      ? this.state.devices : null;
   }
 
   async recoverAdb(action: AdbRecovery): Promise<void> {
