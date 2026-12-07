@@ -12,8 +12,9 @@ const projects: GuestProjectsSnapshot = { kind: 'projects', state: 'ready', proj
 ] };
 const market = { serial: 'phone', packageName: 'com.example.market' };
 const finance = { serial: 'emu', packageName: 'com.example.finance' };
+const transport = { userId: 10, transportId: '7', generation: '123e4567-e89b-42d3-a456-426614174000' };
 
-function setup(overrides: { onProjects?: ConstructorParameters<typeof HubModel>[0]['onProjects']; readFile?: ConstructorParameters<typeof HubModel>[0]['readFile']; projectWaitMs?: number; actionError?: string; deepLinkError?: string; actionTarget?: () => Promise<unknown>; appDetails?: () => Promise<unknown>; permissions?: () => Promise<unknown>; permissionSettingsError?: string; permissionChangeError?: string; recovery?: () => Promise<void> } = {}) {
+function setup(overrides: { onProjects?: ConstructorParameters<typeof HubModel>[0]['onProjects']; listWorktrees?: ConstructorParameters<typeof HubModel>[0]['listWorktrees']; readFile?: ConstructorParameters<typeof HubModel>[0]['readFile']; projectWaitMs?: number; actionError?: string; deepLinkError?: string; actionTarget?: () => Promise<unknown>; appDetails?: () => Promise<unknown>; permissions?: () => Promise<unknown>; permissionSettingsError?: string; permissionChangeError?: string; recovery?: () => Promise<void> } = {}) {
   const persisted = new Map<string, JsonValue>();
   const actions: unknown[] = [];
   const toasts: ToastRequest[] = [];
@@ -28,9 +29,9 @@ function setup(overrides: { onProjects?: ConstructorParameters<typeof HubModel>[
       onDirectory(listener) { onDirectory = listener; return () => {}; },
       onProjects: overrides.onProjects ?? (async listener => { listener(projects); return () => {}; }),
       async listProjects() { return projects; },
-      async listWorktrees(id) { return { kind: 'worktrees', projectId: id, state: 'ready', worktrees: id === 'market' ? [
+      listWorktrees: overrides.listWorktrees ?? (async id => { return { kind: 'worktrees', projectId: id, state: 'ready', worktrees: id === 'market' ? [
         { directory: '/worktrees/market-topic', branch: 'topic', name: 'topic', status: 'ready' },
-      ] : [] }; },
+      ] : [] }; }),
       onServiceEvent(listener) { eventListeners.push(listener); return () => {}; },
       readFile: overrides.readFile ?? (async () => { throw new HostRequestError('NOT_FOUND', 'Not found'); }),
       async toast(notification) { toasts.push(notification); },
@@ -57,7 +58,7 @@ function setup(overrides: { onProjects?: ConstructorParameters<typeof HubModel>[
         if (request.path === '/permissions/settings' && overrides.permissionSettingsError) return { status: 400, body: JSON.stringify({ message: overrides.permissionSettingsError }) };
         if (request.path === '/permissions/change' && overrides.permissionChangeError) return { status: 400, body: JSON.stringify({ message: overrides.permissionChangeError }) };
         if (request.path === '/action-target') {
-          try { return { status: 200, body: JSON.stringify(await (overrides.actionTarget?.() ?? Promise.resolve({ userId: 10 }))) }; }
+          try { return { status: 200, body: JSON.stringify(await (overrides.actionTarget?.() ?? Promise.resolve(transport))) }; }
           catch (error) { return { status: 400, body: JSON.stringify({ message: (error as Error).message }) }; }
         }
         if (request.path === '/actions') {
@@ -135,6 +136,155 @@ test('restores one selection per project and sends only the active worktree or p
   hub.switchTo('/projects/market');
   expect((await when(hub.model, state => state.targetAvailable)).target).toEqual(market);
   expect(env.actions).toEqual([{ action: 'restart', ...market }, { action: 'restart', ...finance }]);
+});
+
+test('a project disappearing in the same directory resets state and invalidates pending actions and confirmations', async () => {
+  let emit!: (snapshot: GuestProjectsSnapshot) => void;
+  const env = setup({ async onProjects(listener) { emit = listener; listener(projects); return () => {}; } });
+  env.persisted.set('target:market', market);
+  const hub = env.fixture('/projects/market');
+  await when(hub.model, state => state.targetAvailable);
+  const confirmation = await hub.model.prepareDestructiveAction('uninstall');
+  const delayed = Promise.withResolvers<void>();
+  env.beforeRead(() => delayed.promise);
+  const pending = hub.model.run('launch');
+  emit({ ...projects, projects: [] });
+  const removed = await when(hub.model, state => state.project === null);
+  expect(removed).toMatchObject({ project: null, target: null, targetAvailable: false, devices: [], packages: [], running: null,
+    projectLoading: false, notice: { tone: 'info', text: 'This folder is not a known project or worktree. Open an OpenChamber project or reopen the panel.' } });
+  delayed.resolve();
+  await pending;
+  env.beforeRead();
+  await hub.model.run('launch');
+  emit(projects);
+  await when(hub.model, state => state.targetAvailable);
+  await hub.model.run('uninstall', confirmation!);
+  expect(env.actions).toEqual([]);
+  expect(env.persisted.get('target:market')).toEqual(market);
+});
+
+test('transient project and worktree failures do not prove a worktree disappeared', async () => {
+  let emit!: (snapshot: GuestProjectsSnapshot) => void;
+  let worktreeState: 'ready' | 'loading' | 'error' | 'rejected' = 'ready';
+  let worktreeRemoved = false;
+  let inventoryCalled: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  let calls = 0;
+  const env = setup({
+    async onProjects(listener) { emit = listener; listener(projects); return () => {}; },
+    async listWorktrees(id) {
+      if (++calls === 2) inventoryCalled?.resolve();
+      if (worktreeState === 'rejected') throw new Error('unavailable');
+      return { kind: 'worktrees', projectId: id, state: worktreeState, worktrees: worktreeState === 'ready' && !worktreeRemoved && id === 'market'
+        ? [{ directory: '/worktrees/market-topic', branch: 'topic', name: 'topic', status: 'ready' }] : [] };
+    },
+  });
+  env.persisted.set('target:market', market);
+  const hub = env.fixture('/worktrees/market-topic');
+  await when(hub.model, state => state.targetAvailable);
+  emit({ ...projects, state: 'loading', projects: [] });
+  expect(hub.state().project?.id).toBe('market');
+  emit({ ...projects, state: 'error', projects: [] });
+  expect(hub.state().project?.id).toBe('market');
+  for (const state of ['loading', 'error', 'rejected'] as const) {
+    worktreeState = state;
+    const before = hub.state();
+    calls = 0;
+    inventoryCalled = Promise.withResolvers<void>();
+    emit(projects);
+    await inventoryCalled.promise;
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    expect(hub.state()).toBe(before);
+    expect(hub.state().project?.id).toBe('market');
+    expect(hub.state().target).toEqual(market);
+  }
+  worktreeState = 'ready';
+  worktreeRemoved = true;
+  emit(projects);
+  await when(hub.model, state => state.project === null);
+});
+
+test('an absent owner is cleared even if another project worktree lookup fails', async () => {
+  let emit!: (snapshot: GuestProjectsSnapshot) => void;
+  let failFinance = false;
+  const env = setup({
+    async onProjects(listener) { emit = listener; listener(projects); return () => {}; },
+    async listWorktrees(id) {
+      if (id === 'finance' && failFinance) throw new Error('unavailable');
+      return { kind: 'worktrees', projectId: id, state: 'ready', worktrees: id === 'market'
+        ? [{ directory: '/worktrees/market-topic', branch: 'topic', name: 'topic', status: 'ready' }] : [] };
+    },
+  });
+  env.persisted.set('target:market', market);
+  const hub = env.fixture('/worktrees/market-topic');
+  await when(hub.model, state => state.targetAvailable);
+  failFinance = true;
+  emit({ ...projects, projects: projects.projects.filter(project => project.id !== 'market') });
+  const state = await when(hub.model, current => current.project === null);
+  expect(state.target).toBeNull();
+  expect(state.targetAvailable).toBe(false);
+  expect(state.notice?.text).toBe('Could not read OpenChamber worktrees. Click Refresh to try again.');
+  await hub.model.run('launch');
+  expect(env.actions).toEqual([]);
+});
+
+test('an unbound folder reports incomplete worktrees and Refresh retries resolution', async () => {
+  let fail = true;
+  const env = setup({ async listWorktrees(id) {
+    if (fail) throw new Error('unavailable');
+    return { kind: 'worktrees', projectId: id, state: 'ready', worktrees: id === 'market'
+      ? [{ directory: '/worktrees/market-topic', branch: 'topic', name: 'topic', status: 'ready' }] : [] };
+  } });
+  env.persisted.set('target:market', market);
+  const hub = env.fixture('/worktrees/market-topic');
+  expect((await when(hub.model, state => !state.projectLoading)).notice?.text).toBe('Could not read OpenChamber worktrees. Click Refresh to try again.');
+  fail = false;
+  await hub.model.refresh();
+  expect((await when(hub.model, state => state.targetAvailable)).target).toEqual(market);
+});
+
+test('a different owner in the same directory never publishes the previous target', async () => {
+  let emit!: (snapshot: GuestProjectsSnapshot) => void;
+  let owner = 'market';
+  const env = setup({
+    async onProjects(listener) { emit = listener; listener(projects); return () => {}; },
+    async listWorktrees(id) {
+      return { kind: 'worktrees', projectId: id, state: 'ready', worktrees: id === owner
+        ? [{ directory: '/worktrees/market-topic', branch: 'topic', name: 'topic', status: 'ready' }] : [] };
+    },
+  });
+  env.persisted.set('target:market', market);
+  env.persisted.set('target:finance', finance);
+  const hub = env.fixture('/worktrees/market-topic');
+  await when(hub.model, state => state.targetAvailable);
+  const delayed = Promise.withResolvers<void>();
+  env.beforeRead(() => delayed.promise);
+  owner = 'finance';
+  emit(projects);
+  const state = await when(hub.model, current => current.project?.id === 'finance');
+  expect(state.target).toBeNull();
+  expect(state.targetAvailable).toBe(false);
+  expect(state.devices).toEqual([]);
+  await hub.model.run('launch');
+  expect(env.actions).toEqual([]);
+  delayed.resolve();
+  env.beforeRead();
+  expect((await when(hub.model, current => current.targetAvailable)).target).toEqual(finance);
+});
+
+test('project disappearance preserves an ongoing ADB recovery', async () => {
+  let emit!: (snapshot: GuestProjectsSnapshot) => void;
+  const delayed = Promise.withResolvers<void>();
+  const env = setup({ async onProjects(listener) { emit = listener; listener(projects); return () => {}; }, recovery: () => delayed.promise });
+  env.persisted.set('target:market', market);
+  const hub = env.fixture('/projects/market');
+  await when(hub.model, state => state.targetAvailable);
+  const pending = hub.model.recoverAdb('restart-server');
+  emit({ ...projects, projects: [] });
+  const removed = await when(hub.model, state => state.project === null);
+  expect(removed.adbRecovery).toBe('restart-server');
+  delayed.resolve();
+  await pending;
+  expect(hub.state().adbRecovery).toBeNull();
 });
 
 test('reports command success through the host without an inline notice', async () => {
@@ -251,13 +401,17 @@ test('destructive actions require an issued matching confirmation and retain sto
   await when(hub.model, state => state.targetAvailable);
   await hub.model.run('clear-data');
   const confirmation = await hub.model.prepareDestructiveAction('clear-data');
-  expect(confirmation).toEqual({ action: 'clear-data', projectId: 'market', target: market, userId: 10 });
+  expect(confirmation).toEqual({ action: 'clear-data', projectId: 'market', target: market, ...transport });
   expect(env.requests.find(request => request.path === '/action-target')).toMatchObject({ method: 'GET', query: market });
   await hub.model.run('uninstall', confirmation!);
   await hub.model.run('clear-data', { ...confirmation! });
+  confirmation!.transportId = '8';
+  await hub.model.run('clear-data', confirmation!);
+  confirmation!.transportId = transport.transportId;
   expect(env.actions).toEqual([]);
   await hub.model.run('clear-data', confirmation!);
-  expect(env.actions).toEqual([{ action: 'clear-data', ...market, userId: 10 }]);
+  expect(env.actions).toEqual([{ action: 'clear-data', ...market, snapshot: transport }]);
+  expect(env.requests.filter(request => request.path === '/action-target')).toHaveLength(1);
   expect(env.toasts).toEqual([{ kind: 'success', message: `Cleared data for ${market.packageName} for Android user 10.` }]);
   await hub.model.run('clear-data', confirmation!);
   expect(env.actions).toHaveLength(1);
@@ -274,7 +428,7 @@ test('uninstall marks the current target unavailable without changing persisted 
   await when(hub.model, state => state.targetAvailable);
   const confirmation = await hub.model.prepareDestructiveAction('uninstall');
   await hub.model.run('uninstall', confirmation!);
-  expect(env.actions).toEqual([{ action: 'uninstall', ...market, userId: 10 }]);
+  expect(env.actions).toEqual([{ action: 'uninstall', ...market, snapshot: transport }]);
   expect(env.toasts).toEqual([{ kind: 'success', message: `Uninstalled ${market.packageName} for Android user 10.` }]);
   expect(hub.state().targetAvailable).toBe(false);
   expect(env.persisted.get('target:market')).toEqual(market);
@@ -283,7 +437,7 @@ test('uninstall marks the current target unavailable without changing persisted 
 test('worktree changes invalidate issued and pending confirmations even for the same target', async () => {
   const delayed = Promise.withResolvers<unknown>();
   let calls = 0;
-  const env = setup({ actionTarget: () => ++calls === 1 ? Promise.resolve({ userId: 0 }) : delayed.promise });
+  const env = setup({ actionTarget: () => ++calls === 1 ? Promise.resolve({ ...transport, userId: 0 }) : delayed.promise });
   env.persisted.set('target:market', market);
   const hub = env.fixture('/projects/market');
   await when(hub.model, state => state.targetAvailable);
@@ -291,7 +445,7 @@ test('worktree changes invalidate issued and pending confirmations even for the 
   const pending = hub.model.prepareDestructiveAction('clear-data');
   hub.switchTo('/worktrees/market-topic');
   await when(hub.model, state => state.targetAvailable);
-  delayed.resolve({ userId: 0 });
+  delayed.resolve({ ...transport, userId: 0 });
   expect(await pending).toBeNull();
   await hub.model.run('uninstall', confirmation!);
   expect(env.actions).toEqual([]);

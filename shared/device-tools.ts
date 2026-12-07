@@ -1,5 +1,5 @@
 import type { HostClient } from '@openchamber/sdk';
-import { APK_CHUNK_BYTES, APK_MAX_BYTES, SCREENSHOT_MAX_BYTES, type DeviceScreenshot } from './protocol';
+import { ANDROID_USER_CHANGED, APK_CHUNK_BYTES, APK_MAX_BYTES, SCREENSHOT_MAX_BYTES, TRANSPORT_BUSY, TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED, readTransportSnapshot, type DeviceScreenshot, type TransportSnapshot } from './protocol';
 
 type Host = Pick<HostClient, 'serviceRequest'>;
 type Progress = { phase: 'uploading'; sent: number; total: number } | { phase: 'installing' };
@@ -7,12 +7,22 @@ type Progress = { phase: 'uploading'; sent: number; total: number } | { phase: '
 class RequestRejected extends Error {}
 class CommitRejected extends Error {}
 class InstallFailed extends Error {}
+export class ApkTargetChanged extends Error {}
+
+function transportMessage(value: unknown): string | undefined {
+  return typeof value === 'string' && [TRANSPORT_UPDATE_REQUIRED, TRANSPORT_TARGET_CHANGED, TRANSPORT_BUSY, ANDROID_USER_CHANGED].includes(value)
+    ? value : undefined;
+}
 
 async function request(host: Host, method: 'GET' | 'POST', path: string, data: Record<string, unknown>): Promise<Record<string, unknown>> {
   const response = await host.serviceRequest(method === 'GET'
     ? { method, path, query: data as Record<string, string> }
     : { method, path, body: JSON.stringify(data) });
-  if (response.status >= 400 && response.status < 500) throw new RequestRejected();
+  if (response.status >= 400 && response.status < 500) {
+    let message: unknown;
+    try { message = JSON.parse(response.body)?.message; } catch { /* Use the fallback. */ }
+    throw new RequestRejected(transportMessage(message));
+  }
   if (response.status < 200 || response.status >= 300) throw new Error('ADB Hub request failed.');
   const value: unknown = JSON.parse(response.body);
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid response.');
@@ -52,15 +62,17 @@ export async function copyScreenshot(host: Host, copyId: string, isCurrent: () =
   }
 }
 
-export async function readApkUser(host: Host, serial: string, isCurrent: () => boolean): Promise<number | null> {
+export async function readApkTarget(host: Host, serial: string, isCurrent: () => boolean): Promise<TransportSnapshot | null> {
   if (!isCurrent()) return null;
   try {
     const result = await request(host, 'GET', '/apk/target', { serial });
     if (!isCurrent()) return null;
-    if (!Number.isSafeInteger(result.userId) || (result.userId as number) < 0) throw new Error('Invalid user.');
-    return result.userId as number;
-  } catch {
+    const snapshot = readTransportSnapshot(result);
+    if (!snapshot) throw new Error('Invalid target snapshot.');
+    return snapshot;
+  } catch (error) {
     if (!isCurrent()) return null;
+    if (error instanceof RequestRejected && error.message) throw error;
     throw new Error('Could not read the Android user.');
   }
 }
@@ -68,16 +80,17 @@ export async function readApkUser(host: Host, serial: string, isCurrent: () => b
 export async function installApk(
   host: Host,
   file: Blob,
-  target: { serial: string; userId: number },
+  target: { serial: string; snapshot: TransportSnapshot },
   isCurrent: () => boolean,
   onProgress: (progress: Progress) => void,
 ): Promise<'installed' | 'abandoned'> {
   if (!isCurrent()) return 'abandoned';
-  if (!file.size || file.size > APK_MAX_BYTES || !target.serial || !Number.isSafeInteger(target.userId) || target.userId < 0) throw new Error('Invalid APK or target.');
+  const snapshot = readTransportSnapshot(target.snapshot);
+  if (!file.size || file.size > APK_MAX_BYTES || !target.serial || !snapshot) throw new Error('Invalid APK or target.');
   let id: string | undefined;
   let committed = false;
   try {
-    const started = await request(host, 'POST', '/apk/start', { serial: target.serial, userId: target.userId, size: file.size });
+    const started = await request(host, 'POST', '/apk/start', { serial: target.serial, snapshot, size: file.size });
     if (typeof started.id !== 'string' || !started.id) throw new Error('Invalid job.');
     id = started.id;
     if (!isCurrent()) return 'abandoned';
@@ -102,7 +115,7 @@ export async function installApk(
     } catch (error) {
       if (error instanceof RequestRejected) {
         committed = false;
-        throw new CommitRejected();
+        throw new CommitRejected(error.message);
       }
       // The commit may have reached the service; reconcile only by status.
     }
@@ -113,7 +126,8 @@ export async function installApk(
       try { status = await request(host, 'GET', '/apk/status', { id }); } catch { throw new Error('Installation status unavailable.'); }
       if (!isCurrent()) return 'abandoned';
       if (status.state === 'installed') return 'installed';
-      if (status.state === 'failed') throw new InstallFailed();
+      if (status.state === 'failed') throw new InstallFailed(transportMessage(status.message));
+      if (status.state === 'outcome-unknown') throw new Error('Installation outcome unknown.');
       if (status.state !== 'installing' && status.state !== 'uploading') throw new Error('Invalid installation status.');
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
@@ -121,8 +135,11 @@ export async function installApk(
     throw new Error('Installation status timed out.');
   } catch (error) {
     if (!isCurrent()) return 'abandoned';
-    if (error instanceof CommitRejected) throw new Error('APK was invalid or rejected by ADB Hub.');
-    if (error instanceof InstallFailed) throw new Error('APK installation failed.');
+    if ((error instanceof RequestRejected || error instanceof CommitRejected || error instanceof InstallFailed) &&
+      (error.message === TRANSPORT_TARGET_CHANGED || error.message === ANDROID_USER_CHANGED)) throw new ApkTargetChanged(error.message);
+    if (error instanceof CommitRejected) throw new Error(error.message || 'APK was invalid or rejected by ADB Hub.');
+    if (error instanceof InstallFailed) throw new Error(error.message || 'APK installation failed.');
+    if (error instanceof RequestRejected && error.message) throw error;
     throw new Error(committed ? 'Installation could not be confirmed. Check the device before trying again.' : 'Could not upload APK.');
   } finally {
     if (id && !committed) {

@@ -1,5 +1,5 @@
 import { HostRequestError, type GuestProject, type GuestProjectsSnapshot, type GuestRequest, type HostClient, type ToastRequest } from '@openchamber/sdk';
-import { PACKAGES_CHANGED, PROJECT_APPS_CHANGED, SELECTION_CHANGED, type Action, type ActionConfirmation, type AdbRecovery, type AppDetails, type DestructiveAction, type Device, type PermissionChange, type PermissionSnapshot, type Target } from './protocol';
+import { PACKAGES_CHANGED, PROJECT_APPS_CHANGED, SELECTION_CHANGED, readTransportSnapshot, type Action, type ActionConfirmation, type AdbRecovery, type AppDetails, type DestructiveAction, type Device, type PermissionChange, type PermissionSnapshot, type Target, type TransportSnapshot } from './protocol';
 import { parseProjectApps, type ProjectApp } from './project-apps';
 
 type Host = Pick<HostClient, 'onReady' | 'onDirectory' | 'onProjects' | 'listProjects' | 'listWorktrees' | 'onServiceEvent' | 'storage' | 'serviceRequest' | 'toast' | 'readFile'>;
@@ -54,7 +54,7 @@ export class HubModel {
   private successfulDiscovery = 0;
   private projectAppsRead = 0;
   private targetVersion = 0;
-  private confirmations = new WeakMap<ActionConfirmation, { context: number; action: DestructiveAction; projectId: string; target: Target; userId: number }>();
+  private confirmations = new WeakMap<ActionConfirmation, { context: number; action: DestructiveAction; projectId: string; target: Target; snapshot: TransportSnapshot }>();
   private permissionSnapshots = new WeakMap<PermissionSnapshot, { context: number; targetVersion: number; projectId: string; target: Target; userId: number; changes: { name: string; change: PermissionChange }[] }>();
 
   constructor(private readonly host: Host, private readonly projectWaitMs = 8000) {}
@@ -129,8 +129,10 @@ export class HubModel {
     try {
       if (projects.state === 'error') throw new Error('Could not read OpenChamber projects. Click Refresh to try again.');
       let project: GuestProject | undefined = projects.projects.find(item => directoryKey(item.directory) === directory);
+      let worktreesIncomplete = false;
       if (!project) {
         const worktrees = await Promise.allSettled(projects.projects.map(item => this.host.listWorktrees(item.id)));
+        worktreesIncomplete = worktrees.some(result => result.status === 'rejected' || result.value.state !== 'ready');
         const matches = projects.projects.filter((_, index) => {
           const result = worktrees[index];
           return result?.status === 'fulfilled' && result.value.worktrees.some(tree =>
@@ -140,15 +142,29 @@ export class HubModel {
       }
       if (context !== this.context || request !== this.resolution) return;
       if (!project) {
-        this.update({ projectLoading: false, notice: { tone: 'info', text: 'This folder is not a known project or worktree. Open an OpenChamber project or reopen the panel.' } });
+        const currentProjectMissing = this.state.project && !projects.projects.some(item => item.id === this.state.project?.id);
+        if (worktreesIncomplete && this.state.project && !currentProjectMissing) return;
+        const notice: Notice = worktreesIncomplete
+          ? { tone: 'error', text: 'Could not read OpenChamber worktrees. Click Refresh to try again.' }
+          : { tone: 'info', text: 'This folder is not a known project or worktree. Open an OpenChamber project or reopen the panel.' };
+        if (this.state.project) {
+          this.context++;
+          this.update({ ...initialState(), adbRecovery: this.state.adbRecovery, projectLoading: false, notice });
+          return;
+        }
+        this.update({ projectLoading: false, notice });
         return;
       }
       if (this.state.project?.id === project.id) {
         if (this.state.project.name !== project.name) this.update({ project });
         return;
       }
-      if (this.state.project) this.context++;
-      this.update({ project, projectLoading: false, notice: null });
+      if (this.state.project) {
+        this.context++;
+        this.update({ ...initialState(), adbRecovery: this.state.adbRecovery, project, projectLoading: false, notice: null });
+      } else {
+        this.update({ project, projectLoading: false, notice: null });
+      }
       void this.reloadProjectApps();
       if (!this.deviceStorage) {
         this.update({ notice: { tone: 'error', text: 'This OpenChamber host does not support local target storage.' } });
@@ -311,10 +327,10 @@ export class HubModel {
     try {
       const response = await this.request({ method: 'GET', path: '/action-target', query: snapshot });
       if (context !== this.context || this.state.project?.id !== project.id || !sameTarget(this.state.target, snapshot) || !this.state.targetAvailable) return null;
-      const userId = response.userId;
-      if (typeof userId !== 'number' || !Number.isSafeInteger(userId) || userId < 0) throw new Error('Could not determine the Android user. Try again.');
-      const confirmation: ActionConfirmation = { action, projectId: project.id, target: { ...snapshot }, userId };
-      this.confirmations.set(confirmation, { context, action, projectId: project.id, target: snapshot, userId });
+      const transport = readTransportSnapshot(response);
+      if (!transport) throw new Error('Could not verify the ADB target. Try again.');
+      const confirmation: ActionConfirmation = { action, projectId: project.id, target: { ...snapshot }, ...transport };
+      this.confirmations.set(confirmation, { context, action, projectId: project.id, target: snapshot, snapshot: transport });
       return confirmation;
     } catch (error) {
       if (context === this.context && this.state.project?.id === project.id && sameTarget(this.state.target, snapshot)) {
@@ -333,7 +349,8 @@ export class HubModel {
     if (destructive && (!confirmation || !issued || issued.context !== context || issued.action !== action ||
       issued.projectId !== project.id || confirmation.action !== action || confirmation.projectId !== project.id ||
       !sameTarget(issued.target, target) || !sameTarget(confirmation.target, target) ||
-      confirmation.userId !== issued.userId || !Number.isSafeInteger(confirmation.userId) || confirmation.userId < 0)) return;
+      confirmation.userId !== issued.snapshot.userId || confirmation.transportId !== issued.snapshot.transportId ||
+      confirmation.generation !== issued.snapshot.generation)) return;
     if (destructive && confirmation) this.confirmations.delete(confirmation);
     this.update({ running: action, notice: null });
     try {
@@ -344,11 +361,11 @@ export class HubModel {
         if (context === this.context) await this.notify({ kind: 'info', message: 'The target changed. Check it before running the action again.' });
         return;
       }
-      await this.request({ method: 'POST', path: '/actions', body: JSON.stringify({ action, ...target, ...(destructive ? { userId: issued!.userId } : {}) }) });
+      await this.request({ method: 'POST', path: '/actions', body: JSON.stringify({ action, ...target, ...(destructive ? { snapshot: issued!.snapshot } : {}) }) });
       if (context === this.context && sameTarget(this.state.target, target)) {
         if (action === 'uninstall') this.update({ targetAvailable: false });
         const result = { launch: 'Launched', stop: 'Stopped', restart: 'Restarted', 'clear-data': 'Cleared data for', uninstall: 'Uninstalled' }[action];
-        await this.notify({ kind: 'success', message: `${result} ${target.packageName}${destructive ? ` for Android user ${issued!.userId}` : ''}.` });
+        await this.notify({ kind: 'success', message: `${result} ${target.packageName}${destructive ? ` for Android user ${issued!.snapshot.userId}` : ''}.` });
       }
     } catch (error) {
       if (context === this.context && sameTarget(this.state.target, target)) {

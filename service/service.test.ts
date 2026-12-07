@@ -3,7 +3,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { TOPIC, type Batch, type CaptureIdentity, type Snapshot } from "../shared/logcat-protocol";
-import { PACKAGES_CHANGED, PROJECT_APPS_CHANGED, SELECTION_CHANGED, type PermissionEntry } from "../shared/protocol";
+import { PACKAGES_CHANGED, PROJECT_APPS_CHANGED, SELECTION_CHANGED, TRANSPORT_BUSY, TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED, readTransportSnapshot, type PermissionEntry } from "../shared/protocol";
 import { Controller } from "./controller";
 import type { Executor } from "./executor";
 import { parsePermissions } from "./permissions-parser";
@@ -519,13 +519,16 @@ describe("Открытие Deep Links в выбранном приложении
 });
 
 describe("Действия с приложением для конкретного пользователя Android", () => {
+  const transportId = "9223372036854775807";
+  const listing = `List of devices attached\nSERIAL device model:Pixel_8 transport_id:${transportId}\nOTHER offline transport_id:2\n`;
   const preflight = [
     ["devices", "-l"],
-    ["-s", "SERIAL", "shell", "am", "get-current-user"],
-    ["-s", "SERIAL", "shell", "pm", "list", "packages", "-3", "--user", "10"],
+    ["-t", transportId, "shell", "am", "get-current-user"],
+    ["-t", transportId, "shell", "pm", "list", "packages", "-3", "--user", "10"],
   ];
 
   async function serveActions(fake: FakeAdb, rejectEmit = false) {
+    fake.devices = listing;
     const events: unknown[][] = [];
     const service = createAdbHubServer({ token: "secret", executor: fake.executor, emit: async (...args) => {
       events.push(args);
@@ -534,10 +537,12 @@ describe("Действия с приложением для конкретног
     const port = await service.listen(); cleanups.push(service.close);
     const base = `http://127.0.0.1:${port}`;
     const lookup = (query: Record<string, string> = target) => fetch(`${base}/action-target?${new URLSearchParams(query)}`, { headers: { authorization: "Bearer secret" } });
-    const action = (action: string, userId: unknown) => fetch(`${base}/actions`, {
-      method: "POST", headers: { authorization: "Bearer secret" }, body: JSON.stringify({ ...target, action, userId }),
+    const post = (path: string, body: unknown) => fetch(`${base}${path}`, {
+      method: "POST", headers: { authorization: "Bearer secret" }, body: JSON.stringify(body),
     });
-    return { base, lookup, action, events };
+    const action = (action: string, snapshot: unknown) => post("/actions", { ...target, action, snapshot });
+    const restart = () => post("/adb/restart-server", {});
+    return { base, lookup, action, restart, post, events };
   }
 
   test("возвращает числовой userId и выполняет только точные команды для него; событие отправляет после удаления", async () => {
@@ -546,14 +551,15 @@ describe("Действия с приложением для конкретног
     expect(fake.calls).toEqual([]);
     const lookup = await hub.lookup();
     expect(lookup.status).toBe(200);
-    expect(await lookup.json()).toEqual({ userId: 10 });
+    const snapshot = readTransportSnapshot(await lookup.json());
+    expect(snapshot).toMatchObject({ userId: 10, transportId });
     expect(fake.calls).toEqual(preflight);
-    const clear = await hub.action("clear-data", 10);
+    const clear = await hub.action("clear-data", snapshot);
     expect(clear.status).toBe(200);
     expect(await clear.json()).toEqual({ ok: true });
     expect(hub.events).toEqual([]);
     fake.hold = args => args.includes("uninstall");
-    const deleting = hub.action("uninstall", 10);
+    const deleting = hub.action("uninstall", snapshot);
     const uninstall = await eventually(() => fake.held[0], Boolean);
     expect(hub.events).toEqual([]);
     uninstall!.close("Success\n");
@@ -562,8 +568,8 @@ describe("Действия с приложением для конкретног
     expect(await removed.json()).toEqual({ ok: true });
     expect(hub.events).toEqual([[PACKAGES_CHANGED]]);
     expect(fake.calls).toEqual([
-      ...preflight, ...preflight, ["-s", "SERIAL", "shell", "pm", "clear", "--user", "10", "org.example"],
-      ...preflight, ["-s", "SERIAL", "shell", "pm", "uninstall", "--user", "10", "org.example"],
+      ...preflight, ...preflight, ["-t", transportId, "shell", "pm", "clear", "--user", "10", "org.example"],
+      ...preflight, ["-t", transportId, "shell", "pm", "uninstall", "--user", "10", "org.example"],
     ]);
   });
 
@@ -573,8 +579,15 @@ describe("Действия с приложением для конкретног
     for (const query of invalidQueries) {
       expect((await hub.lookup(query)).status).toBe(400);
     }
+    expect(fake.calls).toEqual([]);
+    const snapshot = readTransportSnapshot(await (await hub.lookup()).json())!;
+    expect(fake.calls.splice(0)).toEqual(preflight);
     for (const userId of [undefined, null, "10", true, -1, 10.5, Number.MAX_SAFE_INTEGER + 1]) {
-      expect((await hub.action("clear-data", userId)).status).toBe(400);
+      expect((await hub.action("clear-data", { ...snapshot, userId })).status).toBe(400);
+    }
+    for (const invalid of [undefined, 10, { userId: 10 }, { ...snapshot, generation: "foo" }, { ...snapshot, transportId: "-s" },
+      { ...snapshot, transportId: "9223372036854775808" }, { ...snapshot, extra: true }]) {
+      expect((await hub.action("clear-data", invalid)).status).toBe(400);
     }
     expect(fake.calls).toEqual([]);
     expect((await hub.lookup({ ...target, serial: "OTHER" })).status).toBe(400);
@@ -587,37 +600,40 @@ describe("Действия с приложением для конкретног
       expect(fake.calls.splice(0)).toEqual(preflight.slice(0, 2));
     }
     fake.currentUser = "11\n";
-    expect((await hub.action("uninstall", 10)).status).toBe(400);
+    expect((await hub.action("uninstall", snapshot)).status).toBe(400);
     expect(fake.calls.splice(0)).toEqual(preflight.slice(0, 2));
     fake.currentUser = "10\n";
     fake.userPackages = "package:org.example.other\n";
     expect((await hub.lookup()).status).toBe(400);
-    expect((await hub.action("uninstall", 10)).status).toBe(400);
+    expect((await hub.action("uninstall", snapshot)).status).toBe(400);
     expect(fake.calls.splice(0)).toEqual([...preflight, ...preflight]);
     fake.devices = "List of devices attached\nSERIAL offline\nOTHER device\n";
-    expect((await hub.action("uninstall", 10)).status).toBe(400);
+    expect((await hub.action("uninstall", snapshot)).status).toBe(400);
     expect(fake.calls).toEqual(preflight.slice(0, 1));
     expect(hub.events).toEqual([]);
   });
 
   test("не переключается на другой ADB после проверки готовности устройства", async () => {
     const fake = new FakeAdb(); const controller = new Controller(fake.executor);
+    fake.devices = listing;
     const oldHome = process.env.ANDROID_HOME, oldRoot = process.env.ANDROID_SDK_ROOT;
     process.env.ANDROID_HOME = "/fake/sdk-a"; process.env.ANDROID_SDK_ROOT = "/fake/sdk-b";
     try {
       const first = "/fake/sdk-a/platform-tools/adb", second = "/fake/sdk-b/platform-tools/adb";
       fake.missingFiles.add("adb");
+      const snapshot = await controller.actionTarget(target);
+      fake.calls.length = 0; fake.files.length = 0;
       fake.hold = args => args.includes("get-current-user");
-      const clearing = controller.action("clear-data", target, 10);
+      const clearing = controller.action("clear-data", target, snapshot);
       const currentUser = await eventually(() => fake.held[0], Boolean);
       fake.missingFiles.add(first);
       await controller.devices();
       currentUser!.close(fake.currentUser);
       await expect(clearing).rejects.toThrow("Could not find adb.");
       expect(fake.calls).toEqual([
-        preflight[0]!, preflight[0]!, preflight[1]!, preflight[0]!, preflight[0]!, preflight[0]!, preflight[2]!,
+        preflight[0]!, preflight[1]!, preflight[0]!, preflight[0]!, preflight[0]!, preflight[2]!,
       ]);
-      expect(fake.files).toEqual(["adb", first, first, first, first, second, first]);
+      expect(fake.files).toEqual([first, first, first, first, second, first]);
     } finally {
       controller.shutdown();
       if (oldHome === undefined) delete process.env.ANDROID_HOME; else process.env.ANDROID_HOME = oldHome;
@@ -627,13 +643,110 @@ describe("Действия с приложением для конкретног
 
   test("принимает только Success и не раскрывает исходный вывод ADB при ошибке", async () => {
     const fake = new FakeAdb(); const hub = await serveActions(fake);
+    const snapshot = await (await hub.lookup()).json();
     for (const output of ["Failure [PRIVATE details]\n", "Success\nPRIVATE details\n", "", " Success\n"]) {
       fake.destructiveOutput = output;
-      const response = await hub.action("uninstall", 10);
+      const response = await hub.action("uninstall", snapshot);
       expect(response.status).toBe(400);
       expect(await response.json()).toEqual({ message: "The adb command failed." });
     }
     expect(hub.events).toEqual([]);
+  });
+
+  test("не подставляет serial без штатного последнего ID и отличает смену цели от старых Tools", async () => {
+    const fake = new FakeAdb(); const hub = await serveActions(fake);
+    const snapshot = await (await hub.lookup()).json();
+    for (const [output, message] of [
+      [listing.replace(transportId, "19"), TRANSPORT_TARGET_CHANGED],
+      [listing.replace(transportId, "9223372036854775808"), TRANSPORT_TARGET_CHANGED],
+      [`${listing}SERIAL device transport_id:19\n`, TRANSPORT_TARGET_CHANGED],
+      [listing.replace(`transport_id:${transportId}`, `transport_id:${transportId} model:Pixel`), TRANSPORT_TARGET_CHANGED],
+      [listing.replace(` transport_id:${transportId}`, ""), TRANSPORT_TARGET_CHANGED],
+      ["List of devices attached\nSERIAL device model:transport_id:7\n", TRANSPORT_UPDATE_REQUIRED],
+    ] as const) {
+      fake.calls.length = 0;
+      fake.devices = output;
+      const response = await hub.action("clear-data", snapshot);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ message });
+      expect(fake.calls).toEqual([["devices", "-l"]]);
+    }
+    expect(await (await hub.lookup()).json()).toEqual({ message: TRANSPORT_UPDATE_REQUIRED });
+  });
+
+  test("резервирует сервер до preflight и удерживает резерв после SIGKILL до close", async () => {
+    const fake = new FakeAdb(); const hub = await serveActions(fake);
+    const snapshot = await (await hub.lookup()).json();
+    fake.delayedClose = true;
+    fake.hold = args => args.includes("get-current-user") || args.includes("clear");
+    const clearing = hub.action("clear-data", snapshot);
+    const checking = await eventually(() => fake.held[0], Boolean);
+    try {
+      expect(await (await hub.restart()).json()).toEqual({ message: TRANSPORT_BUSY });
+      checking!.close("10\n");
+      const mutation = await eventually(() => fake.held[1], Boolean);
+      mutation!.stdout.write(Buffer.alloc(1_000_001));
+      expect(mutation!.signals).toEqual(["SIGKILL"]);
+      expect(await (await hub.restart()).json()).toEqual({ message: TRANSPORT_BUSY });
+      expect(fake.calls.some(args => args[0] === "kill-server")).toBe(false);
+      mutation!.close("", 1);
+      expect(await (await clearing).json()).toEqual({ message: "The adb response exceeds the size limit." });
+      expect((await hub.restart()).status).toBe(200);
+    } finally { for (const child of fake.held) child.close("", 1); }
+  });
+
+  test("разрешает параллельные операции, но блокирует Restart до close обеих", async () => {
+    const fake = new FakeAdb(); const hub = await serveActions(fake);
+    fake.devices = listing.replace("OTHER offline", "OTHER device");
+    const other = { ...target, serial: "OTHER" };
+    const firstSnapshot = await (await hub.lookup()).json();
+    const secondSnapshot = await (await hub.lookup(other)).json();
+    fake.hold = args => args.includes("clear") || args.includes("uninstall");
+    const clearing = hub.action("clear-data", firstSnapshot);
+    try {
+      const clear = await eventually(() => fake.held[0], Boolean);
+      const uninstalling = hub.post("/actions", { ...other, action: "uninstall", snapshot: secondSnapshot });
+      const uninstall = await eventually(() => fake.held[1], Boolean);
+      expect(clear!.args.slice(0, 2)).toEqual(["-t", transportId]);
+      expect(uninstall!.args.slice(0, 2)).toEqual(["-t", "2"]);
+      expect(await (await hub.restart()).json()).toEqual({ message: TRANSPORT_BUSY });
+      clear!.close("Success\n");
+      expect((await clearing).status).toBe(200);
+      expect(await (await hub.restart()).json()).toEqual({ message: TRANSPORT_BUSY });
+      expect(fake.calls.some(args => args[0] === "kill-server")).toBe(false);
+      uninstall!.close("Success\n");
+      expect((await uninstalling).status).toBe(200);
+      expect((await hub.restart()).status).toBe(200);
+    } finally { for (const child of fake.held) child.close("", 1); }
+  });
+
+  test("начало даже неудачного Restart инвалидирует снимок и GET, повторно выданный ID не помогает", async () => {
+    const fake = new FakeAdb(); const hub = await serveActions(fake);
+    const snapshot = readTransportSnapshot(await (await hub.lookup()).json())!;
+    expect((await hub.post("/adb/reconnect-offline", {})).status).toBe(200);
+    expect(await (await hub.lookup()).json()).toEqual(snapshot);
+    fake.hold = args => args.includes("packages") || args[0] === "kill-server";
+    const pendingLookup = hub.lookup();
+    const packages = await eventually(() => fake.held[0], Boolean);
+    const restart = hub.restart();
+    const kill = await eventually(() => fake.held[1], Boolean);
+    try {
+      const rejected = await hub.action("uninstall", snapshot);
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toEqual({ message: TRANSPORT_TARGET_CHANGED });
+      packages!.close(fake.userPackages);
+      expect(await (await pendingLookup).json()).toEqual({ message: TRANSPORT_TARGET_CHANGED });
+      kill!.close("", 1);
+      expect((await restart).status).toBe(400);
+      const failed = await hub.action("uninstall", snapshot);
+      expect(failed.status).toBe(400);
+      expect(await failed.json()).toEqual({ message: TRANSPORT_TARGET_CHANGED });
+      expect(fake.calls.at(-1)).toEqual(["kill-server"]);
+      fake.hold = () => false;
+      const replacement = readTransportSnapshot(await (await hub.lookup()).json())!;
+      expect(replacement).toMatchObject({ transportId, userId: 10 });
+      expect(replacement.generation).not.toBe(snapshot.generation);
+    } finally { for (const child of fake.held) child.close("", 1); }
   });
 });
 

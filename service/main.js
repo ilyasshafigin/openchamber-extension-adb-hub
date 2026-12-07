@@ -235,7 +235,7 @@ class Commands {
     this.execute = execute;
     this.timeoutMs = timeoutMs;
   }
-  async runFile(file, args, wifi) {
+  async runFile(file, args, wifi, waitForClose = false) {
     let child;
     try {
       child = this.execute(file, args);
@@ -246,10 +246,16 @@ class Commands {
     }
     this.children.add(child);
     return new Promise((resolve, reject) => {
-      let stdout = "", stderr = "", bytes = 0, settled = false, stdinFailed = false;
+      let stdout = "", stderr = "", bytes = 0, settled = false, stdinFailed = false, closed = false;
+      let pendingError;
       const finish = (error) => {
         if (settled)
           return;
+        if (waitForClose && !closed) {
+          pendingError ??= error;
+          clearTimeout(timer);
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         this.children.delete(child);
@@ -259,8 +265,15 @@ class Commands {
           resolve(stdout);
       };
       const stop = (error) => {
-        child.kill("SIGKILL");
-        finish(error);
+        if (waitForClose) {
+          if (pendingError)
+            return;
+          finish(error);
+          child.kill("SIGKILL");
+        } else {
+          child.kill("SIGKILL");
+          finish(error);
+        }
       };
       const timer = setTimeout(() => stop(wifi ? new AdbTimeout("The adb command timed out.") : new SafeError("The adb command timed out.")), this.timeoutMs);
       child.stdout.on("data", (chunk) => {
@@ -275,6 +288,11 @@ class Commands {
       });
       child.on("error", (error) => finish(error.code === "ENOENT" ? new MissingAdb : new SafeError("Could not start adb.")));
       child.once("close", (code) => {
+        closed = true;
+        if (pendingError) {
+          finish(pendingError);
+          return;
+        }
         if (wifi && /(?:^|\n)\s*(?:adb:\s*)?(?:unknown|unrecognized) command\b/i.test(stdout + `
 ` + stderr)) {
           finish(new AdbUnavailable("This version of adb does not support the Wi-Fi command."));
@@ -300,11 +318,11 @@ class Commands {
       }
     });
   }
-  async run(args, file) {
+  async run(args, file, waitForClose = false) {
     if (file === undefined)
-      return (await this.runSelected(args)).output;
+      return (await this.runSelected(args, undefined, waitForClose)).output;
     try {
-      return await this.runFile(file, args);
+      return await this.runFile(file, args, undefined, waitForClose);
     } catch (error) {
       if (!(error instanceof MissingAdb))
         throw error;
@@ -314,10 +332,10 @@ class Commands {
   async runWifi(command, address, code) {
     return (await this.runSelected([command, address], { code })).output;
   }
-  async runSelected(args, wifi) {
+  async runSelected(args, wifi, waitForClose = false) {
     const file = this.executable;
     try {
-      return { file, output: await this.runFile(file, args, wifi) };
+      return { file, output: await this.runFile(file, args, wifi, waitForClose) };
     } catch (error) {
       if (!(error instanceof MissingAdb))
         throw error;
@@ -327,7 +345,7 @@ class Commands {
           continue;
         const candidate = join(root, "platform-tools", "adb");
         try {
-          const output = await this.runFile(candidate, args, wifi);
+          const output = await this.runFile(candidate, args, wifi, waitForClose);
           this.executable = candidate;
           return { file: candidate, output };
         } catch (next) {
@@ -350,6 +368,21 @@ class Commands {
 import { createServer } from "node:http";
 
 // shared/protocol.ts
+function isTransportId(value) {
+  return typeof value === "string" && /^[1-9][0-9]{0,18}$/.test(value) && (value.length < 19 || value <= "9223372036854775807");
+}
+function readTransportSnapshot(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 3 || !Object.hasOwn(value, "userId") || !Object.hasOwn(value, "transportId") || !Object.hasOwn(value, "generation"))
+    return null;
+  const { userId, transportId, generation } = value;
+  if (typeof userId !== "number" || !Number.isSafeInteger(userId) || userId < 0 || !isTransportId(transportId) || typeof generation !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(generation))
+    return null;
+  return { userId, transportId, generation };
+}
+var TRANSPORT_UPDATE_REQUIRED = "Update Android SDK Platform Tools on the OpenChamber host: this ADB does not report transport IDs.";
+var TRANSPORT_TARGET_CHANGED = "The ADB target has changed. Select it again and retry.";
+var TRANSPORT_BUSY = "A protected ADB operation is already in progress.";
+var ANDROID_USER_CHANGED = "The current Android user has changed.";
 var SELECTION_CHANGED = "selection-changed";
 var PACKAGES_CHANGED = "packages-changed";
 var PROJECT_APPS_CHANGED = "project-apps-changed";
@@ -369,9 +402,6 @@ function object(input) {
   if (input === null || typeof input !== "object" || Array.isArray(input))
     throw new SafeError("Invalid APK request.");
   return input;
-}
-function validUserId(value) {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 function decodeChunk(value) {
   const invalid = () => new SafeError("Invalid APK chunk.");
@@ -394,26 +424,30 @@ class ApkInstaller {
   async target(serial) {
     if (this.closed)
       throw new SafeError("The APK installer is unavailable.");
-    const { userId } = await this.resolveTarget(serial);
-    return { userId };
+    const { snapshot } = await this.options.transport.transportTarget(serial);
+    this.options.transport.assertTransportGeneration(snapshot.generation);
+    return snapshot;
   }
   async start(input) {
-    const { serial, userId, size } = object(input);
-    if (typeof serial !== "string" || !validUserId(userId))
+    const { serial, snapshot: rawSnapshot, size } = object(input);
+    const snapshot = readTransportSnapshot(rawSnapshot);
+    if (typeof serial !== "string" || !snapshot)
       throw new SafeError("Invalid APK installation target.");
     if (typeof size !== "number" || !Number.isSafeInteger(size) || size < zipSignature.length || size > APK_MAX_BYTES) {
       throw new SafeError("Invalid APK size.");
     }
     if (this.closed)
       throw new SafeError("The APK installer is unavailable.");
+    this.options.transport.assertTransportGeneration(snapshot.generation);
     if (this.active)
       throw new SafeError("An APK upload or install is already in progress.");
-    const job = { id: randomUUID(), serial, userId, size, offset: 0, signature: Buffer.alloc(zipSignature.length), phase: "preparing" };
+    const job = { id: randomUUID(), serial, snapshot, size, offset: 0, signature: Buffer.alloc(zipSignature.length), phase: "preparing" };
     this.active = job;
     const setup = this.prepare(job);
     job.pending = setup;
     try {
       await setup;
+      this.options.transport.assertTransportGeneration(snapshot.generation);
       job.pending = undefined;
       return { id: job.id };
     } catch (error) {
@@ -421,15 +455,9 @@ class ApkInstaller {
       throw error instanceof SafeError ? error : new SafeError("Could not prepare the APK upload.");
     }
   }
-  async resolveTarget(serial, expected) {
-    const target = await this.options.resolveDeviceUser(serial, expected);
-    if (target.serial !== serial || !validUserId(target.userId) || expected !== undefined && target.userId !== expected) {
-      throw new SafeError("The APK installation target has changed.");
-    }
-    return target;
-  }
   async prepare(job) {
-    await this.resolveTarget(job.serial, job.userId);
+    await this.options.transport.transportTarget(job.serial, job.snapshot);
+    this.options.transport.assertTransportGeneration(job.snapshot.generation);
     if (this.closed)
       throw new SafeError("The APK installer is unavailable.");
     job.directory = await mkdtemp(join2(tmpdir(), "adb-hub-apk-"));
@@ -482,13 +510,20 @@ class ApkInstaller {
   }
   commit(id) {
     const job = this.getUpload(id);
+    try {
+      this.options.transport.assertTransportGeneration(job.snapshot.generation);
+    } catch (error) {
+      this.dispose(job).catch(() => {});
+      throw error;
+    }
     if (job.pending || job.offset !== job.size)
       throw new SafeError("The APK upload is incomplete.");
     if (!job.signature.equals(zipSignature))
       throw new SafeError("The upload does not have an APK ZIP signature.");
+    const release = this.options.transport.reserveProtectedOperation(job.snapshot);
     job.phase = "installing";
     clearTimeout(job.timer);
-    const install = this.install(job);
+    const install = this.install(job).finally(release);
     job.pending = install;
     install.then((status) => {
       if (!this.closed)
@@ -587,34 +622,36 @@ class ApkInstaller {
   async install(job) {
     if (!job.path)
       return { state: "failed", message: "The APK upload is no longer available." };
-    let target;
+    let file;
     try {
-      target = await this.resolveTarget(job.serial, job.userId);
-    } catch {
-      return { state: "failed", message: "Could not verify the selected device and Android user for installation." };
+      ({ file } = await this.options.transport.transportTarget(job.serial, job.snapshot, true));
+    } catch (error) {
+      const message = error instanceof SafeError && [TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED, ANDROID_USER_CHANGED].includes(error.message) ? error.message : "Could not verify the selected device and Android user for installation.";
+      return { state: "failed", message };
     }
     if (this.closed)
       return { state: "failed", message: "The APK installer is unavailable." };
     let child;
     try {
-      child = this.options.executor(target.file, ["-s", job.serial, "install", "--no-incremental", "-R", "--user", String(job.userId), job.path]);
+      child = this.options.executor(file, ["-t", job.snapshot.transportId, "install", "--no-incremental", "-R", "--user", String(job.snapshot.userId), job.path]);
     } catch {
       return { state: "failed", message: "Could not start adb." };
     }
     return new Promise((resolve) => {
-      let stdout = "", bytes = 0, stopped;
-      const stop = (message) => {
+      let stdout = "", bytes = 0, stopped, outcomeUnknown = false;
+      const stop = (message, unknown = false) => {
         if (stopped)
           return;
         stopped = message;
+        outcomeUnknown = unknown;
         child.kill("SIGKILL");
       };
       job.stopInstall = () => stop("The APK installer is unavailable.");
-      const timer = setTimeout(() => stop("adb install timed out; check the device for the result."), this.options.installTimeoutMs ?? 120000);
+      const timer = setTimeout(() => stop("adb install timed out; check the device for the result.", true), this.options.installTimeoutMs ?? 120000);
       const count = (chunk) => {
         bytes += chunk.length;
         if (bytes > maxInstallOutputBytes)
-          stop("The adb install response exceeds the size limit.");
+          stop("The adb install response exceeds the size limit.", true);
       };
       child.stdout.on("data", (chunk) => {
         count(chunk);
@@ -628,7 +665,9 @@ class ApkInstaller {
       child.once("close", (code) => {
         clearTimeout(timer);
         job.stopInstall = undefined;
-        if (!stopped && code === 0 && stdout.split(/\r?\n/).includes("Success"))
+        if (outcomeUnknown)
+          resolve({ state: "outcome-unknown" });
+        else if (!stopped && code === 0 && stdout.split(/\r?\n/).includes("Success"))
           resolve({ state: "installed" });
         else
           resolve({ state: "failed", message: stopped ?? "adb could not install the APK without replacing an existing app." });
@@ -638,6 +677,7 @@ class ApkInstaller {
 }
 
 // service/controller.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
 import { isIP } from "node:net";
 
 // service/app-details.ts
@@ -936,6 +976,9 @@ function wifiEndpoint(value) {
 
 class Controller {
   commands;
+  generation = randomUUID2();
+  protectedOperations = 0;
+  restarting = false;
   constructor(executor) {
     this.commands = new Commands(executor);
   }
@@ -953,11 +996,14 @@ class Controller {
         return [];
       }
       const model = match[3]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
-      return [{ serial: match[1], label: model || match[1], state: match[2] }];
+      const device = { serial: match[1], label: model || match[1], state: match[2] };
+      const fields = match[3]?.split(/\s+/) ?? [];
+      const transportId = fields.at(-1)?.match(/^transport_id:(.*)$/)?.[1];
+      return [{ device, transportId, reportsTransport: fields.some((field) => field.startsWith("transport_id:")) }];
     });
   }
   async devices() {
-    return this.parseDevices(await this.commands.run(["devices", "-l"]));
+    return this.parseDevices(await this.commands.run(["devices", "-l"])).map((row) => row.device);
   }
   async wifiCommand(command, value, code) {
     const address = typeof value === "string" ? wifiEndpoint(value) : undefined;
@@ -1002,21 +1048,44 @@ class Controller {
       }
       return;
     }
-    let file;
+    if (this.protectedOperations > 0)
+      throw new SafeError(TRANSPORT_BUSY);
+    if (this.restarting)
+      throw new SafeError("ADB recovery is in progress.");
+    this.restarting = true;
+    this.generation = randomUUID2();
     try {
-      ({ file } = await this.commands.runSelected(["kill-server"]));
-    } catch {
-      throw new SafeError("Could not stop the ADB server.");
+      let file;
+      try {
+        ({ file } = await this.commands.runSelected(["kill-server"], undefined, true));
+      } catch {
+        throw new SafeError("Could not stop the ADB server.");
+      }
+      try {
+        await this.commands.run(["start-server"], file, true);
+      } catch {
+        throw new SafeError("ADB server stopped, but could not be started.");
+      }
+    } finally {
+      this.restarting = false;
     }
-    try {
-      await this.commands.run(["start-server"], file);
-    } catch {
-      throw new SafeError("ADB server stopped, but could not be started.");
-    }
+  }
+  assertTransportGeneration(generation) {
+    if (generation !== this.generation)
+      throw new SafeError(TRANSPORT_TARGET_CHANGED);
+    if (this.restarting)
+      throw new SafeError("ADB recovery is in progress.");
+  }
+  reserveProtectedOperation(snapshot) {
+    this.assertTransportGeneration(snapshot.generation);
+    this.protectedOperations++;
+    return () => {
+      this.protectedOperations--;
+    };
   }
   async ready(deviceSerial) {
     const { file, output } = await this.commands.runSelected(["devices", "-l"]);
-    if (!this.parseDevices(output).some((device) => device.serial === deviceSerial && device.state === "device"))
+    if (!this.parseDevices(output).some(({ device }) => device.serial === deviceSerial && device.state === "device"))
       throw new SafeError("Device is not ready.");
     return file;
   }
@@ -1052,13 +1121,17 @@ class Controller {
   }
   async deviceUser(value, expectedUserId) {
     const { file, serial: deviceSerial } = await this.readyDevice(value);
-    const currentUser = (await this.commands.run(["-s", deviceSerial, "shell", "am", "get-current-user"], file)).trim();
+    const userId = await this.currentUser(["-s", deviceSerial], file, expectedUserId);
+    return { file, serial: deviceSerial, userId };
+  }
+  async currentUser(selector, file, expectedUserId, waitForClose = false) {
+    const currentUser = (await this.commands.run([...selector, "shell", "am", "get-current-user"], file, waitForClose)).trim();
     const userId = Number(currentUser);
     if (!/^\d+$/.test(currentUser) || !Number.isSafeInteger(userId))
       throw new SafeError("Could not determine the current Android user.");
     if (expectedUserId !== undefined && userId !== expectedUserId)
-      throw new SafeError("The current Android user has changed.");
-    return { file, serial: deviceSerial, userId };
+      throw new SafeError(ANDROID_USER_CHANGED);
+    return userId;
   }
   async verifiedActionTarget(deviceSerial, pkg, expectedUserId) {
     const { file, userId } = await this.deviceUser(deviceSerial, expectedUserId);
@@ -1067,9 +1140,38 @@ class Controller {
       throw new SafeError("Package is not installed for the selected Android user.");
     return { file, userId };
   }
+  async transportTarget(value, expected, waitForClose = false) {
+    const deviceSerial = serial(value), generation = expected?.generation ?? this.generation;
+    this.assertTransportGeneration(generation);
+    const { file, output } = await this.commands.runSelected(["devices", "-l"], undefined, waitForClose);
+    this.assertTransportGeneration(generation);
+    const rows = this.parseDevices(output);
+    const matching = rows.filter(({ device }) => device.serial === deviceSerial);
+    const row = matching[0];
+    if (matching.length !== 1 || row?.device.state !== "device") {
+      throw new SafeError(expected || matching.length > 1 ? TRANSPORT_TARGET_CHANGED : "Device is not ready.");
+    }
+    if (!rows.some((row2) => row2.reportsTransport))
+      throw new SafeError(TRANSPORT_UPDATE_REQUIRED);
+    const { transportId } = row;
+    if (!isTransportId(transportId) || expected && expected.transportId !== transportId || rows.some((other) => other !== row && other.transportId === transportId))
+      throw new SafeError(TRANSPORT_TARGET_CHANGED);
+    const userId = await this.currentUser(["-t", transportId], file, expected?.userId, waitForClose);
+    this.assertTransportGeneration(generation);
+    return { file, snapshot: { userId, transportId, generation } };
+  }
+  async protectedActionTarget(deviceSerial, pkg, expected) {
+    const { file, snapshot } = await this.transportTarget(deviceSerial, expected, !!expected);
+    this.assertTransportGeneration(snapshot.generation);
+    const selector = ["-t", snapshot.transportId, "shell", "pm"];
+    const installed = await this.commands.run([...selector, "list", "packages", "-3", "--user", String(snapshot.userId)], file, !!expected);
+    this.assertTransportGeneration(snapshot.generation);
+    if (!installed.split(/\r?\n/).includes(`package:${pkg}`))
+      throw new SafeError("Package is not installed for the selected Android user.");
+    return { file, snapshot, selector };
+  }
   async actionTarget(target) {
-    const { userId } = await this.verifiedActionTarget(serial(target.serial), packageName(target.packageName));
-    return { userId };
+    return (await this.protectedActionTarget(serial(target.serial), packageName(target.packageName))).snapshot;
   }
   async appDetails(target) {
     const deviceSerial = serial(target.serial), pkg = packageName(target.packageName);
@@ -1165,16 +1267,22 @@ class Controller {
       throw new SafeError("Could not open the link in the selected app. Check that the app supports this link and the device is connected.");
     }
   }
-  async action(action, target, userId) {
+  async action(action, target, input) {
     const deviceSerial = serial(target.serial), pkg = packageName(target.packageName);
     if (action === "clear-data" || action === "uninstall") {
-      if (typeof userId !== "number" || !Number.isSafeInteger(userId) || userId < 0)
-        throw new SafeError("Invalid Android user ID.");
-      const { file } = await this.verifiedActionTarget(deviceSerial, pkg, userId);
-      const command = action === "clear-data" ? "clear" : "uninstall";
-      const output = await this.commands.run(["-s", deviceSerial, "shell", "pm", command, "--user", String(userId), pkg], file);
-      if (!/^Success(?:\r?\n)?$/.test(output))
-        throw new SafeError("The adb command failed.");
+      const snapshot = readTransportSnapshot(input);
+      if (!snapshot)
+        throw new SafeError("Invalid ADB target snapshot.");
+      const release = this.reserveProtectedOperation(snapshot);
+      try {
+        const { file, selector } = await this.protectedActionTarget(deviceSerial, pkg, snapshot);
+        const command = action === "clear-data" ? "clear" : "uninstall";
+        const output = await this.commands.run([...selector, command, "--user", String(snapshot.userId), pkg], file, true);
+        if (!/^Success(?:\r?\n)?$/.test(output))
+          throw new SafeError("The adb command failed.");
+      } finally {
+        release();
+      }
       return;
     }
     if (action !== "launch" && action !== "stop" && action !== "restart")
@@ -1200,7 +1308,7 @@ class Controller {
 }
 
 // service/logcat-controller.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 
 // shared/logcat-protocol.ts
 var TOPIC = "logcat.batch";
@@ -1436,7 +1544,7 @@ class LogcatController {
   parser;
   processes = new Map;
   state = {
-    instanceId: randomUUID2(),
+    instanceId: randomUUID3(),
     runId: 0,
     revision: 0,
     status: "idle",
@@ -1782,7 +1890,7 @@ async function captureScreenshot(executor, file, serial2) {
 
 // service/screenshot-clipboard.ts
 import { execFile } from "node:child_process";
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
 import { mkdtemp as mkdtemp2, rm as rm2, writeFile } from "node:fs/promises";
 import { tmpdir as tmpdir2 } from "node:os";
@@ -1824,7 +1932,7 @@ class ScreenshotClipboard {
       return;
     if (!pngBase64.length || pngBase64.length > 4 * Math.ceil(SCREENSHOT_MAX_BYTES / 3) || Buffer.byteLength(pngBase64, "base64") > SCREENSHOT_MAX_BYTES)
       return;
-    const id = randomUUID3();
+    const id = randomUUID4();
     const ttlMs = this.options.ttlMs ?? COPY_TTL_MS;
     this.latest = { id, pngBase64, expiresAt: this.now() + ttlMs };
     this.timer = setTimeout(() => {
@@ -1903,7 +2011,7 @@ function createAdbHubServer(options) {
   };
   const installer = new ApkInstaller({
     executor: options.executor,
-    resolveDeviceUser: (serial2, expected) => controller.deviceUser(serial2, expected),
+    transport: controller,
     onInstalled: packagesChanged
   });
   const logcat = new LogcatController({ executor: options.executor, emit: options.emit, pollMs: options.logcatPollMs, captureExecutable: (target) => controller.captureExecutable(target) });
@@ -1936,7 +2044,9 @@ function createAdbHubServer(options) {
         return;
       }
       if (req.method === "GET" && url.pathname === "/action-target") {
-        reply(200, await controller.actionTarget({ serial: url.searchParams.get("serial"), packageName: url.searchParams.get("packageName") }));
+        const snapshot = await controller.actionTarget({ serial: url.searchParams.get("serial"), packageName: url.searchParams.get("packageName") });
+        controller.assertTransportGeneration(snapshot.generation);
+        reply(200, snapshot);
         return;
       }
       if (req.method === "GET" && url.pathname === "/permissions") {
@@ -1948,7 +2058,9 @@ function createAdbHubServer(options) {
         return;
       }
       if (req.method === "GET" && url.pathname === "/apk/target") {
-        reply(200, await installer.target(url.searchParams.get("serial")));
+        const snapshot = await installer.target(url.searchParams.get("serial"));
+        controller.assertTransportGeneration(snapshot.generation);
+        reply(200, snapshot);
         return;
       }
       if (req.method === "GET" && url.pathname === "/apk/status") {
@@ -2070,10 +2182,13 @@ function createAdbHubServer(options) {
         if (Object.keys(body).length)
           throw new SafeError("Expected an empty object.");
         await options.emit(url.pathname === "/selection-changed" ? SELECTION_CHANGED : PROJECT_APPS_CHANGED);
-      } else {
-        await controller.action(body.action, { serial: body.serial, packageName: body.packageName }, body.userId);
+      } else if (url.pathname === "/actions") {
+        await controller.action(body.action, { serial: body.serial, packageName: body.packageName }, body.snapshot);
         if (body.action === "uninstall")
           packagesChanged();
+      } else {
+        reply(404, { message: "Route not found." });
+        return;
       }
       reply(200, { ok: true });
     } catch (error) {

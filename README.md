@@ -23,7 +23,7 @@ ADB commands run on the OpenChamber host, not on the device running the OpenCham
 - **Restart ADB server** beside **Refresh** is available even when no devices are listed. After confirmation, it runs `adb kill-server` and `adb start-server` on the OpenChamber host, then rescans. Restarting the server can interrupt Logcat and other ADB operations, including ones outside OpenChamber.
 - When an offline device is present, **Reconnect offline** appears above the device list. It runs `adb reconnect offline` for offline and unauthorized connections globally, not just one device, then rescans. An unauthorized device still requires authorization on the device. The saved selection is preserved; this does not guarantee reconnection, including for wireless devices.
 - The main panel shows the app version and version code. **App details** lists the minimum and target SDK levels and the activities, services, receivers, and providers reported by Android. Older devices may not return a component list.
-- **Clear data** and **Uninstall** are separate from the launch controls. Before confirming, check the package, device, and Android user. Clearing data removes that app's data for the selected user; uninstalling removes the app and its data for that user. If the active Android user changes before confirmation, the action is rejected. Neither action changes the saved target, project configuration, or source of an active Logcat capture.
+- **Clear data** and **Uninstall** are separate from the launch controls. Before confirming, check the package, device, and Android user. Clearing data removes that app's data for the selected user; uninstalling removes the app and its data for that user. If the Android user or ADB transport changes, or you restart the ADB server from ADB Hub, start the action again and review the target. Neither action changes the saved target, project configuration, or source of an active Logcat capture.
 - **Deep Links → Open in app** sends an HTTP(S) or custom-scheme link to the selected app. If that package cannot handle the link, ADB Hub reports a failure instead of opening another app. The link field is not saved.
 
 ### Connect over Wi-Fi
@@ -51,7 +51,9 @@ Open **Permissions** in the main panel to see permissions requested by the selec
 Open **Device tools** for the selected device:
 
 - **Capture screenshot** previews the full device screen in the panel; the panel does not offer saving or downloading the image. Protected Android content may appear blank. **Copy PNG** puts the latest capture on the macOS clipboard of the computer running the OpenChamber service. For copying, the service temporarily writes the PNG to disk and removes the temporary file after the copy attempt. This requires the `osascript` permission. Capture again if the image is no longer available to copy.
-- **Install APK** accepts one local `.apk` file up to 128 MiB. Check the device and Android user before installing. Existing apps are not replaced or downgraded, and permissions are not granted automatically. Leaving the panel can stop an upload, but cannot undo an installation already sent to Android. Installing an APK does not change the selected app.
+- **Install APK** accepts one local `.apk` file up to 128 MiB. Check the device and Android user before installing. Existing apps are not replaced or downgraded, and permissions are not granted automatically. Leaving the panel can stop an upload, but cannot undo an installation already sent to Android. If ADB Hub cannot confirm the result, check the device before trying again. Installing an APK does not change the selected app.
+
+**Clear data**, **Uninstall**, and **Install APK** require `adb` on the OpenChamber host to report a transport ID for the selected device. If ADB Hub says the ID is unavailable, update Android SDK Platform Tools on that host. This check does not verify the device's physical identity or detect every ADB server restart performed outside ADB Hub.
 
 ### Project apps
 
@@ -78,7 +80,7 @@ Open **Logcat** in the ADB Hub panel and select **Start**. A capture stays pinne
 
 **Back to target**, closing the panel, or switching projects does not stop a capture. Switching projects shows the new project's target; reopening Logcat shows the original capture source and recent entries. Restarting the app keeps the capture and updates its process filter when the new process appears. Disabling the extension or restarting its service ends the capture without automatically restarting it.
 
-Logcat keeps a bounded buffer in memory. **More → Clear buffer** clears that buffer, not the device's Logcat buffer. Logs may contain sensitive information; take care before copying or sharing them. Favorites set in ADB Hub stay in the local OpenChamber profile; favorites from the standalone Logcat are not imported.
+Logcat keeps a bounded buffer in memory. **More → Clear buffer** clears that buffer, not the device's Logcat buffer. The capture filters by app process, not by Android user; it may include entries from the same package in both personal and work profiles. Logs may contain sensitive information; take care before copying or sharing them. Favorites set in ADB Hub stay in the local OpenChamber profile; favorites from the standalone Logcat are not imported.
 
 <a href="assets/logcat.png"><img src="assets/logcat.png" width="680" alt="ADB Hub Logcat capturing entries filtered by the Choreographer tag"></a>
 

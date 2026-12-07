@@ -2,12 +2,14 @@ import { connectHost } from '@openchamber/sdk';
 import { applyHostReady, mountBanner, mountButton, mountSearchField } from '@openchamber/sdk/ui';
 import { HubModel } from '../shared/model';
 import type { HubState } from '../shared/model';
-import type { Action, ActionConfirmation, DestructiveAction, PermissionSnapshot, PermissionChange, AppDetails, AdbRecovery } from '../shared/protocol';
+import type { Action, ActionConfirmation, DestructiveAction, AppDetails } from '../shared/protocol';
 import { mountProjectPopover } from './project-popover';
 import { LogcatView } from './logcat';
 import { DeviceToolsView } from './device-tools';
+import { createPermissionsView } from './permissions';
+import { createStatusTarget, statusDetailsEligible } from './status-target';
 import { mountBackButton } from './back-button';
-import { runWifi, wifiResponseIdentity } from './wifi';
+import { createAdbConnection } from './adb-connection';
 
 const host = connectHost();
 const model = new HubModel(host);
@@ -27,73 +29,20 @@ let logcat: LogcatView | null = null;
 let deviceTools: DeviceToolsView | null = null;
 let deviceStorage = false;
 let confirmation: ActionConfirmation | null = null;
-let restartConfirmation = false;
 let preparing = false;
 let confirmationVersion = 0;
 let rawDirectory: string | null = null;
 let popoversAvailable = false;
 let started = false;
 let childInitialized = false;
-let selectorOpen = false;
-let selectorIndex = -1;
 let deepLinkDraft = '';
 let activePopover: { id: string; anchor: HTMLElement; applicationId: string; directory: string; version: number } | null = null;
 let deferredRender = false;
 let childDirectory: string | null = null;
-let permissionTarget: { projectId: string; serial: string; packageName: string; context: number } | null = null;
-let permissionSnapshot: PermissionSnapshot | null = null;
-let permissionLoading = false;
-let permissionChanging = false;
-let permissionRequest = 0;
-let permissionConfirmation: { snapshot: PermissionSnapshot; name: string; change: PermissionChange } | null = null;
 let appDetails: AppDetails | null = null;
 let appDetailsKey: string | null = null;
 let appDetailsLoading = false;
 let appDetailsRequest = 0;
-let wifiOpen = false;
-let wifiKind: 'pair' | 'connect' = 'pair';
-let wifiAddress = '';
-let wifiCode = '';
-let wifiMessage = '';
-let wifiBusy = false;
-let wifiVersion = 0;
-
-function closeWifi(): void {
-  wifiVersion++;
-  wifiOpen = false; wifiAddress = ''; wifiCode = ''; wifiMessage = ''; wifiKind = 'pair';
-}
-
-function submitWifi(): void {
-  if (wifiBusy || recoveryBlocked(state) || restartConfirmation || !wifiOpen || surface !== 'panel' || mode !== 'target') return;
-  const kind = wifiKind;
-  const address = wifiAddress.trim();
-  const code = wifiCode;
-  wifiCode = '';
-  if (!address || (kind === 'pair' && !/^\d{6}$/.test(code))) {
-    wifiMessage = 'Enter an IP address and port' + (kind === 'pair' ? ' and a six-digit pairing code.' : '.');
-    render(); return;
-  }
-  const version = ++wifiVersion;
-  const context = contextVersion;
-  const project = state?.project?.id;
-  wifiBusy = true; wifiMessage = ''; render();
-  const current = () => wifiOpen && version === wifiVersion && contextVersion === context && state?.project?.id === project && surface === 'panel' && mode === 'target';
-  void runWifi(kind, async () => {
-    const response = await host.serviceRequest({ method: 'POST', path: `/adb/wifi/${kind}`, body: JSON.stringify(kind === 'pair' ? { address, code } : { address }) });
-    return wifiResponseIdentity(response.status, response.body, kind);
-  }, () => model.refreshWifiDevices(), current).then(outcome => {
-    if (!current() || outcome === 'stale') return;
-    if (typeof outcome === 'object') wifiMessage = outcome.error;
-    else if (outcome === 'connected') wifiMessage = 'Connected over Wi-Fi.';
-    else if (kind === 'pair' && (outcome === 'paired' || outcome === 'refresh-failed')) {
-      wifiMessage = 'Paired, not connected yet. Connect by address using the IP and port on the main Wireless debugging screen.';
-      wifiKind = 'connect'; wifiAddress = '';
-    } else if (outcome === 'refresh-failed') wifiMessage = 'Could not verify the connection. Refresh and try again.';
-    else if (outcome === 'not-connected') wifiMessage = 'Not connected yet. Check the address and try again.';
-    else wifiMessage = 'Could not complete the Wi-Fi request. Check the details and try again.';
-  }).finally(() => { wifiBusy = false; render(); });
-}
-
 function currentDetailsKey(current: HubState | null): string | null {
   if (!current?.project || !current.target) return null;
   return JSON.stringify([contextVersion, current.project.id, current.target.serial, current.target.packageName]);
@@ -103,14 +52,6 @@ function clearAppDetails(): void {
   appDetailsRequest++;
   appDetails = null; appDetailsKey = null; appDetailsLoading = false;
   if (mode === 'app-details') mode = 'target';
-}
-
-function statusDetailsEligible(current: HubState | null): boolean {
-  const target = current?.target;
-  return !!current?.project && !current.projectLoading && !!target && current.targetAvailable &&
-    current.selectedSerial === target.serial && current.packageInventoryReady && !current.loadingDevices && !current.loadingPackages && !current.saving &&
-    current.devices.some((device) => device.serial === target.serial && device.state === 'device') &&
-    current.projectApps.some((app) => app.applicationId === target.packageName) && current.packages.includes(target.packageName);
 }
 
 function loadAppDetails(force = false): void {
@@ -129,44 +70,30 @@ function loadAppDetails(force = false): void {
   });
 }
 
+const adbConnection = createAdbConnection({
+  host, model, app, getState: () => state, getContext: () => contextVersion,
+  getSurface: () => surface, getMode: () => mode,
+  isActionConfirmationBlocked: () => preparing || !!confirmation,
+  render, invoke, element, button,
+});
+
+const permissions = createPermissionsView({
+  model, app, getState: () => state, getContext: () => contextVersion,
+  isActive: () => mode === 'permissions', allowed, render,
+  onBack: closePermissions, invoke, element, button,
+});
+
 function closePermissions(): void {
-  permissionRequest++;
-  permissionTarget = null;
-  permissionSnapshot = null;
-  permissionConfirmation = null;
-  permissionLoading = false;
-  permissionChanging = false;
+  permissions.close();
   if (mode === 'permissions') mode = 'target';
-}
-
-function permissionTargetMatches(current: HubState | null): boolean {
-  return !!permissionTarget && !!current && current.project?.id === permissionTarget.projectId && current.target?.serial === permissionTarget.serial && current.target.packageName === permissionTarget.packageName && contextVersion === permissionTarget.context;
-}
-
-function loadPermissions(): void {
-  if (mode !== 'permissions' || permissionLoading || !permissionTargetMatches(state) || !allowed(state)) return;
-  const request = ++permissionRequest;
-  permissionLoading = true;
-  permissionChanging = false;
-  permissionSnapshot = null;
-  permissionConfirmation = null;
-  render();
-  void model.readPermissions().then((snapshot) => {
-    if (request !== permissionRequest || mode !== 'permissions' || !permissionTargetMatches(state)) return;
-    permissionSnapshot = snapshot;
-  }).catch(() => {}).finally(() => {
-    if (request !== permissionRequest || mode !== 'permissions' || !permissionTargetMatches(state)) return;
-    permissionLoading = false;
-    render();
-  });
 }
 
 function openPermissions(): void {
   if (!allowed(state) || !state?.project || !state.target) return;
   resetConfirmation();
-  permissionTarget = { projectId: state.project.id, serial: state.target.serial, packageName: state.target.packageName, context: contextVersion };
+  permissions.open({ projectId: state.project.id, serial: state.target.serial, packageName: state.target.packageName, context: contextVersion });
   mode = 'permissions';
-  loadPermissions();
+  permissions.load();
   app.querySelector<HTMLElement>('[data-focus-key="button:Back to target"] button')?.focus({ preventScroll: true });
 }
 
@@ -223,14 +150,9 @@ function focusCancel(): void {
   app.querySelector<HTMLElement>('[data-focus-key="button:Cancel"] button')?.focus({ preventScroll: true });
 }
 
-function focusPermissionAction(name: string): void {
-  const root = Array.from(app.querySelectorAll<HTMLElement>('[data-permission-action]')).find((item) => item.dataset.permissionAction === name);
-  root?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
-}
-
 function prepare(action: DestructiveAction): void {
   if (preparing || !allowed(state)) return;
-  restartConfirmation = false;
+  adbConnection.resetRestart();
   const version = ++confirmationVersion;
   preparing = true;
   render();
@@ -268,12 +190,12 @@ function setDirectory(value: string | null): void {
   rawDirectory = value;
   const next = value ? value.replace(/\\/g, '/').replace(/\/+$/, '') || '/' : null;
   if (directory !== undefined && directory !== next) {
-    closeWifi();
+    adbConnection.closeWifi();
     clearAppDetails();
     closePermissions();
     closeDeviceTools();
     resetConfirmation();
-    restartConfirmation = false;
+    adbConnection.resetRestart();
     clearSearch();
     projectId = null;
     contextVersion++;
@@ -350,48 +272,6 @@ function empty(parent: HTMLElement, text: string): void {
   parent.append(element('p', 'empty', text));
 }
 
-function recoveryBlocked(current: HubState | null): boolean {
-  return !current || wifiBusy || !!current.adbRecovery || current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running || preparing || !!confirmation;
-}
-
-function wifiForm(parent: HTMLElement, current: HubState): void {
-  const box = element('div', 'wifi');
-  button(box, wifiOpen ? 'Close Wi-Fi' : 'Connect over Wi-Fi', () => {
-    if (wifiOpen) closeWifi(); else { wifiOpen = true; wifiMessage = ''; }
-    render();
-  }, !wifiOpen && (!current.project || recoveryBlocked(current) || restartConfirmation));
-  if (wifiOpen) {
-    const form = element('form', 'wifi-form');
-    form.append(element('p', 'device-recovery-hint', wifiKind === 'pair'
-      ? 'Android 11+: open Wireless debugging → Pair device with pairing code. Enter the pairing IP and port and six-digit code.'
-      : 'Enter the IP and port from the main Wireless debugging screen. This port differs from the pairing port.'));
-    form.append(element('p', 'device-recovery-hint', 'The phone must be on the same Wi-Fi network and reachable from the OpenChamber host, not just this client.'));
-    const field = (label: string, value: string, name: 'address' | 'code') => {
-      const wrapper = element('label', 'wifi-field', label);
-      const input = element('input', 'deep-links-input');
-      input.value = value; input.autocomplete = 'off'; input.dataset.wifiField = name;
-      input.placeholder = name === 'address' ? 'IP:port' : '000000';
-      if (name === 'code') { input.type = 'password'; input.inputMode = 'numeric'; input.maxLength = 6; }
-      input.disabled = wifiBusy;
-      input.addEventListener('input', () => { if (name === 'address') wifiAddress = input.value; else wifiCode = input.value; });
-      input.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); submitWifi(); } });
-      wrapper.append(input); form.append(wrapper);
-    };
-    field('IP address and port', wifiAddress, 'address');
-    if (wifiKind === 'pair') field('Pairing code', wifiCode, 'code');
-    const actions = element('div', 'wifi-actions');
-    button(actions, wifiKind === 'pair' ? 'Pair with code' : 'Connect', submitWifi, wifiBusy || recoveryBlocked(current) || restartConfirmation, wifiBusy, 'default');
-    button(actions, wifiKind === 'pair' ? 'Connect by address' : 'Pair with code instead', () => {
-      wifiKind = wifiKind === 'pair' ? 'connect' : 'pair'; wifiCode = ''; wifiAddress = ''; wifiMessage = ''; render();
-    }, wifiBusy);
-    form.append(actions);
-    if (wifiMessage) { const message = element('p', 'device-recovery-hint', wifiMessage); message.setAttribute('role', 'status'); form.append(message); }
-    form.addEventListener('submit', event => { event.preventDefault(); submitWifi(); });
-    box.append(form);
-  }
-  parent.append(box);
-}
-
 function picker(parent: HTMLElement, current: HubState): void {
   const wrapper = element('section', 'picker');
   wrapper.setAttribute('aria-label', 'Choose target');
@@ -401,42 +281,15 @@ function picker(parent: HTMLElement, current: HubState): void {
   label.append(element('p', '', 'Choose a device, then an installed app.'));
   heading.append(label);
   const recoveryBusy = !!current.adbRecovery;
-  const blockedRecovery = recoveryBlocked(current);
   const headingActions = element('div', 'picker-heading-actions');
-  button(headingActions, 'Refresh', () => invoke(() => model.refresh()), wifiBusy || current.projectLoading || current.loadingDevices || current.loadingPackages || current.saving || !!current.running || recoveryBusy, current.loadingDevices);
-  button(headingActions, 'Restart ADB server', () => {
-    if (recoveryBlocked(state)) return;
-    restartConfirmation = true; render();
-    app.querySelector<HTMLElement>('.recovery-confirmation [data-focus-key="button:Cancel"] button')?.focus({ preventScroll: true });
-  }, blockedRecovery || restartConfirmation, current.adbRecovery === 'restart-server', 'destructive');
+  adbConnection.mountHeadingActions(headingActions, current);
   heading.append(headingActions);
   wrapper.append(heading);
-  if (restartConfirmation) {
-    const box = element('section', 'confirmation recovery-confirmation');
-    box.setAttribute('role', 'group');
-    box.setAttribute('aria-label', 'Confirm ADB server restart');
-    box.append(element('h2', '', 'Restart ADB server?'));
-    box.append(element('p', 'confirmation-hint', 'This restarts the ADB server on this host and may interrupt Logcat and other ADB tasks, including tasks outside OpenChamber.'));
-    const buttons = element('div', 'confirmation-buttons');
-    button(buttons, 'Cancel', cancelRestart);
-    const confirmRoot = element('div'); confirmRoot.dataset.focusKey = 'button:Confirm ADB restart'; buttons.append(confirmRoot);
-    mountButton(confirmRoot, { label: 'Restart ADB server', size: 'sm', variant: 'destructive', disabled: blockedRecovery, onClick: () => {
-      if (!restartConfirmation || recoveryBlocked(state)) return;
-      restartConfirmation = false;
-      recoverAdb('restart-server');
-    } });
-    box.append(buttons); wrapper.append(box);
-  }
+  adbConnection.mountConfirmation(wrapper, current);
   const grid = element('div', 'picker-grid');
   const devices = element('section', 'picker-column');
   devices.append(element('span', 'section-label', 'Device'));
-  wifiForm(devices, current);
-  if (current.devices.some((device) => device.state === 'offline')) {
-    const recovery = element('div', 'device-recovery');
-    button(recovery, 'Reconnect offline', () => recoverAdb('reconnect-offline'), blockedRecovery || restartConfirmation, current.adbRecovery === 'reconnect-offline');
-    recovery.append(element('p', 'device-recovery-hint', 'Retries connections to all offline and unauthorized devices.'));
-    devices.append(recovery);
-  }
+  adbConnection.mountDeviceControls(devices, current);
   if (current.devices.some((device) => device.state === 'unauthorized')) {
     devices.append(element('p', 'device-recovery-hint device-authorization-hint', 'Confirm the USB debugging prompt on your device.'));
   }
@@ -519,20 +372,26 @@ function picker(parent: HTMLElement, current: HubState): void {
   parent.append(wrapper);
 }
 
-function cancelRestart(): void {
-  restartConfirmation = false;
-  render();
-  app.querySelector<HTMLElement>('.picker-heading-actions [data-focus-key="button:Restart ADB server"] button')?.focus({ preventScroll: true });
-}
-
-function recoverAdb(action: AdbRecovery): void {
-  const current = state;
-  if (!current || recoveryBlocked(current)) return;
-  if (action === 'reconnect-offline' && !current.devices.some((device) => device.state === 'offline')) return;
-  invoke(() => model.recoverAdb(action));
-}
-
 const quickActions: { action: Action; label: string }[] = [{ action: 'launch', label: 'Launch' }, { action: 'stop', label: 'Force stop' }, { action: 'restart', label: 'Restart' }];
+
+const statusTargetView = createStatusTarget({
+  app, getState: () => state, isStatus: () => surface === 'status', allowed, render, element, button, quickActions,
+  run: (action) => invoke(() => model.run(action)),
+  select: (value, selector) => {
+    const restoreFocus = selector.contains(document.activeElement);
+    render();
+    if (restoreFocus) app.querySelector<HTMLButtonElement>('[data-focus-key="project-app-select"]')?.focus({ preventScroll: true });
+    localError = '';
+    void model.selectPackage(value).catch(() => {
+      localError = 'Something went wrong. Try again.';
+      render();
+    }).finally(() => {
+      if (restoreFocus && surface === 'status' && document.activeElement === document.body) {
+        app.querySelector<HTMLButtonElement>('[data-focus-key="project-app-select"]:not(:disabled)')?.focus({ preventScroll: true });
+      }
+    });
+  },
+});
 
 function target(parent: HTMLElement, current: HubState): void {
   const card = element('section', 'target');
@@ -699,177 +558,13 @@ function deviceToolsEntry(parent: HTMLElement, current: HubState): void {
   parent.append(section);
 }
 
-function permissionsPage(parent: HTMLElement, current: HubState): void {
-  const page = element('section', 'permissions-page');
-  const header = element('div', 'permissions-header');
-  mountBackButton(header, () => { closePermissions(); render(); app.querySelector<HTMLElement>('[data-focus-key="button:View"] button')?.focus({ preventScroll: true }); });
-  header.append(element('h1', '', 'Permissions'));
-  page.append(header);
-  const target = permissionTarget;
-  if (target) {
-    const device = current.devices.find((item) => item.serial === target.serial);
-    const source = element('div', 'permissions-source');
-    source.append(element('strong', '', target.packageName));
-    source.append(element('div', 'permissions-subtitle', device?.label && device.label !== target.serial ? `${device.label} · ${target.serial}` : target.serial));
-    if (permissionSnapshot) source.append(element('div', 'permissions-subtitle', `Android user ${permissionSnapshot.userId}`));
-    page.append(source);
-  }
-  const actions = element('div', 'permissions-actions');
-  button(actions, 'Reload', loadPermissions, permissionLoading || !allowed(current), permissionLoading);
-  button(actions, 'Open system settings', () => {
-    const snapshot = permissionSnapshot;
-    if (!snapshot || permissionLoading || !permissionTargetMatches(state) || !allowed(state)) return;
-    invoke(() => model.openPermissionSettings(snapshot));
-  }, permissionLoading || !permissionSnapshot || !allowed(current));
-  page.append(actions);
-  const note = element('p', 'permissions-note', 'Unknown means the status could not be determined; it does not mean access was denied. Other system controls may also affect access.');
-  page.append(note);
-  const results = element('div', 'permissions-results');
-  results.setAttribute('aria-label', 'App permissions');
-  if (permissionLoading) results.append(element('p', 'permissions-empty', permissionChanging ? 'Updating permission…' : 'Loading permissions…'));
-  else if (!permissionSnapshot) results.append(element('p', 'permissions-empty', 'Could not load permissions. Try Reload.'));
-  else if (!permissionSnapshot.permissions.length) results.append(element('p', 'permissions-empty', 'No permissions found for this app.'));
-  else for (const permission of permissionSnapshot.permissions) {
-    const row = element('div', 'permission-row');
-    row.append(element('span', 'permission-name', permission.name));
-    const rowEnd = element('div', 'permission-end');
-    const change = permission.change;
-    if (change && ((change === 'grant' && permission.status === 'not-granted') || (change === 'revoke' && permission.status === 'granted'))) {
-      const snapshot = permissionSnapshot;
-      button(rowEnd, change === 'grant' ? 'Grant' : 'Revoke', () => {
-        if (permissionSnapshot !== snapshot || !permissionTargetMatches(state) || !allowed(state) || permissionLoading) return;
-        permissionConfirmation = { snapshot, name: permission.name, change };
-        render(); app.querySelector<HTMLElement>('[data-focus-key="button:Cancel"] button')?.focus({ preventScroll: true });
-      }, !allowed(current) || permissionLoading || !!permissionConfirmation);
-      const actionRoot = rowEnd.lastElementChild;
-      if (actionRoot instanceof HTMLElement) actionRoot.dataset.permissionAction = permission.name;
-    }
-    rowEnd.append(element('span', `permission-status ${permission.status}`, permission.status === 'granted' ? 'Granted' : permission.status === 'not-granted' ? 'Not granted' : 'Unknown'));
-    row.append(rowEnd);
-    results.append(row);
-    if (permissionConfirmation?.snapshot === permissionSnapshot && permissionConfirmation.name === permission.name && target) {
-      const pending = permissionConfirmation;
-      const box = element('section', 'confirmation'); box.setAttribute('role', 'group'); box.setAttribute('aria-label', `Confirm ${pending.change} permission`);
-      box.append(element('h2', '', pending.change === 'grant' ? 'Grant permission?' : 'Revoke permission?'));
-      box.append(element('p', 'confirmation-hint', pending.change === 'revoke' ? 'Revoking this permission may stop the app.' : 'This grants the permission to this app.'));
-      box.append(element('p', 'confirmation-identity', `${target.packageName}\n${target.serial}\nAndroid user ${pending.snapshot.userId}\n${pending.name}`));
-      const actions = element('div', 'confirmation-buttons');
-      button(actions, 'Cancel', () => { permissionConfirmation = null; render(); focusPermissionAction(pending.name); });
-      const confirmRoot = element('div'); confirmRoot.dataset.focusKey = 'button:Confirm permission'; actions.append(confirmRoot);
-      mountButton(confirmRoot, { label: pending.change === 'grant' ? 'Grant' : 'Revoke', size: 'sm', variant: 'destructive', disabled: !allowed(current) || permissionLoading, onClick: () => {
-        if (permissionConfirmation !== pending || permissionSnapshot !== pending.snapshot || !permissionTargetMatches(state) || !allowed(state) || permissionLoading) return;
-        const version = ++permissionRequest;
-        permissionConfirmation = null; permissionLoading = true; permissionChanging = true; render();
-        void model.changePermission(pending.snapshot, pending.name, pending.change).catch(() => {}).finally(() => {
-          if (version !== permissionRequest || mode !== 'permissions' || !permissionTargetMatches(state)) return;
-          permissionLoading = false; permissionChanging = false;
-          if (allowed(state)) loadPermissions(); else { permissionSnapshot = null; render(); }
-        });
-      } });
-      box.append(actions); results.append(box);
-    }
-  }
-  page.append(results); parent.append(page);
-}
-
 function statusTarget(parent: HTMLElement, current: HubState): void {
-  const serial = current.selectedSerial;
-  const device = current.devices.find((item) => item.serial === serial);
-  const deviceReady = !!serial && device?.state === 'device';
-  const inventoryReady = deviceReady && current.packageInventoryReady && !current.loadingDevices && !current.loadingPackages;
-  const selected = current.target?.serial === serial ? current.target.packageName : null;
-  const isProjectApp = !!selected && current.projectApps.some((item) => item.applicationId === selected);
-  const selector = element('div', 'status-selector');
-  const trigger = element('button', 'status-trigger');
-  trigger.type = 'button'; trigger.dataset.focusKey = 'project-app-select';
-  trigger.setAttribute('role', 'combobox');
-  trigger.setAttribute('aria-label', 'Project app'); trigger.setAttribute('aria-haspopup', 'listbox');
-  trigger.setAttribute('aria-expanded', String(selectorOpen)); trigger.setAttribute('aria-controls', 'project-app-list');
-  const selectedApp = current.projectApps.find((item) => item.applicationId === selected);
-  trigger.append(element('span', 'status-trigger-label', selectedApp?.label ?? 'Choose project app'), element('span', 'status-chevron', selectorOpen ? '▴' : '▾'));
-  trigger.title = selectedApp?.label ?? 'Choose project app';
-  trigger.disabled = !current.project || current.projectLoading || !current.projectApps.length || current.saving || !!current.running;
-  if (trigger.disabled && selectorOpen) { selectorOpen = false; selectorIndex = -1; trigger.setAttribute('aria-expanded', 'false'); trigger.lastElementChild!.textContent = '▾'; }
-  selector.append(trigger);
-  const seen = new Set<string>();
-  const choices: { id: string; label: string; disabled: boolean; detail: string }[] = [];
-  for (const item of current.projectApps) {
-    if (seen.has(item.applicationId)) continue;
-    seen.add(item.applicationId);
-    const installed = inventoryReady && current.packages.includes(item.applicationId);
-    const status = installed ? '' : inventoryReady ? ' · Not installed' : ' · Availability unknown';
-    choices.push({ id: item.applicationId, label: item.label, detail: `${item.applicationId}${status}`, disabled: !installed });
-  }
-  const choose = (value: string) => {
-    const latest = state;
-    const ready = !!latest?.selectedSerial && latest.devices.some((item) => item.serial === latest.selectedSerial && item.state === 'device');
-    if (!latest?.project || latest.projectLoading || !ready || !latest.packageInventoryReady || latest.loadingDevices || latest.loadingPackages || latest.saving || latest.running || !latest.projectApps.some((item) => item.applicationId === value) || !latest.packages.includes(value)) return;
-    const restoreFocus = selector.contains(document.activeElement);
-    selectorOpen = false; selectorIndex = -1;
-    render();
-    if (restoreFocus) app.querySelector<HTMLButtonElement>('[data-focus-key="project-app-select"]')?.focus({ preventScroll: true });
-    localError = '';
-    void model.selectPackage(value).catch(() => {
-      localError = 'Something went wrong. Try again.';
-      render();
-    }).finally(() => {
-      if (restoreFocus && surface === 'status' && document.activeElement === document.body) {
-        app.querySelector<HTMLButtonElement>('[data-focus-key="project-app-select"]:not(:disabled)')?.focus({ preventScroll: true });
-      }
-    });
-  };
-  trigger.addEventListener('click', (event) => { event.stopPropagation(); selectorOpen = !selectorOpen; selectorIndex = choices.findIndex((item) => item.id === selected && !item.disabled); render(); });
-  trigger.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && selectorOpen) { event.preventDefault(); event.stopPropagation(); selectorOpen = false; selectorIndex = -1; render(); return; }
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      event.preventDefault(); selectorOpen = true;
-      const enabled = choices.map((item, index) => item.disabled ? -1 : index).filter((index) => index >= 0);
-      if (enabled.length) {
-        const position = enabled.indexOf(selectorIndex);
-        selectorIndex = enabled[position < 0 ? (event.key === 'ArrowDown' ? 0 : enabled.length - 1) : (position + (event.key === 'ArrowDown' ? 1 : -1) + enabled.length) % enabled.length]!;
-      }
-      render(); return;
-    }
-    if (event.key === 'Enter' && selectorOpen && selectorIndex >= 0) { event.preventDefault(); const choice = choices[selectorIndex]; if (choice && !choice.disabled) choose(choice.id); }
-  });
-  if (selectorOpen && !trigger.disabled) {
-    const list = element('div', 'status-options'); list.id = 'project-app-list'; list.setAttribute('role', 'listbox'); list.setAttribute('aria-label', 'Project apps');
-    choices.forEach((item, index) => {
-      const choice = element('button', 'status-option'); choice.type = 'button'; choice.id = `project-app-option-${index}`;
-      choice.setAttribute('role', 'option'); choice.setAttribute('aria-selected', String(item.id === selected)); choice.disabled = item.disabled; choice.tabIndex = -1;
-      if (index === selectorIndex) choice.classList.add('highlighted');
-      const content = element('span', 'status-option-content'); content.append(element('span', 'status-option-label', item.label), element('span', 'status-option-detail', item.detail));
-      choice.append(content); if (item.id === selected) choice.append(element('span', 'check', '✓'));
-      choice.addEventListener('click', (event) => { event.stopPropagation(); choose(item.id); }); list.append(choice);
-    });
-    if (selectorIndex >= 0) trigger.setAttribute('aria-activedescendant', `project-app-option-${selectorIndex}`);
-    selector.append(list);
-  }
-  parent.append(selector);
-  const deviceText = serial ? `${device?.label && device.label !== serial ? `${device.label} · ` : ''}${serial}` : 'No device selected';
-  parent.append(element('p', 'status-device', deviceText));
-  if (statusDetailsEligible(current) && appDetails && appDetailsKey === currentDetailsKey(current)) {
-    const parts = [appDetails.versionName ? `Version ${appDetails.versionName}` : '', appDetails.versionCode ? `code ${appDetails.versionCode}` : ''].filter(Boolean);
-    if (parts.length) parent.append(element('p', 'status-version', parts.join(' · ')));
-  }
-  if (!current.projectApps.length) parent.append(element('p', 'status-help', 'No project apps configured. Open ADB Hub to choose a target.'));
-  else if (!deviceReady) parent.append(element('p', 'status-help', 'Choose an available device in ADB Hub.'));
-  else if (!inventoryReady) parent.append(element('p', 'status-help', current.loadingDevices || current.loadingPackages ? 'Checking installed apps…' : 'Check installed apps in ADB Hub.'));
-  else if (!isProjectApp) parent.append(element('p', 'status-help', 'Choose a project app.'));
-  const blocked = !allowed(current) || !inventoryReady || !isProjectApp || !selected || !current.packages.includes(selected);
-  const actions = element('div', 'actions');
-  for (const spec of quickActions) button(actions, spec.label, () => {
-    const now = state;
-    const target = now?.target;
-    if (!now || !target || !allowed(now) || now.selectedSerial !== target.serial || !now.packageInventoryReady || now.loadingDevices || now.loadingPackages || !now.devices.some((item) => item.serial === target.serial && item.state === 'device') || !now.projectApps.some((item) => item.applicationId === target.packageName) || !now.packages.includes(target.packageName)) return;
-    invoke(() => model.run(spec.action));
-  }, !!blocked, current.running === spec.action, spec.action === 'launch' ? 'default' : 'outline');
-  parent.append(actions);
+  statusTargetView.mount(parent, current, appDetailsKey === currentDetailsKey(current) ? appDetails : null);
 }
 
 function render(): void {
   if (!state) return;
-  if (wifiOpen && (surface !== 'panel' || mode !== 'target')) closeWifi();
+  adbConnection.closeWifiIfInactive();
   if (activePopover && !activePopover.anchor.isConnected) retirePopover();
   if (surface !== 'status' && mode === 'logcat') {
     if (!logcat) {
@@ -893,7 +588,7 @@ function render(): void {
   const compact = surface === 'status';
   const page = element('div', compact ? 'status' : 'panel');
   if (!compact && (mode === 'permissions' || mode === 'app-details')) {
-    if (mode === 'permissions') permissionsPage(page, current);
+    if (mode === 'permissions') permissions.mount(page, current);
     else appDetailsPage(page, current);
     app.replaceChildren(page);
     if (focusKey) {
@@ -933,7 +628,8 @@ function render(): void {
     if (next && !((next instanceof HTMLButtonElement || next instanceof HTMLSelectElement) && next.disabled)) next.focus({ preventScroll: true });
     else if (!next && focusKey.startsWith('add:')) app.querySelector<HTMLInputElement>('[data-search="package"] input')?.focus({ preventScroll: true });
   }
-  if (compact && selectorOpen && selectorIndex >= 0) app.querySelector<HTMLElement>(`#project-app-option-${selectorIndex}`)?.scrollIntoView({ block: 'nearest' });
+  const highlightedId = compact ? statusTargetView.highlightedId() : null;
+  if (highlightedId) app.querySelector<HTMLElement>(`#${highlightedId}`)?.scrollIntoView({ block: 'nearest' });
   measure();
   if (!activePopover) loadAppDetails();
 }
@@ -950,38 +646,29 @@ function measure(): void {
 }
 
 app.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && restartConfirmation && surface !== 'status' && mode === 'target') {
-    event.preventDefault(); event.stopPropagation(); cancelRestart(); return;
-  }
-  if (event.key === 'Escape' && permissionConfirmation && mode === 'permissions') {
-    const name = permissionConfirmation.name;
-    event.preventDefault(); event.stopPropagation(); permissionConfirmation = null; render(); focusPermissionAction(name); return;
-  }
+  if (adbConnection.cancelOnEscape(event)) return;
+  if (permissions.cancelConfirmation(event)) return;
   if (event.key === 'Escape' && confirmation && surface !== 'status' && mode === 'target') {
     const key = confirmation.action === 'clear-data' ? 'Clear data' : 'Uninstall';
     event.preventDefault(); event.stopPropagation(); resetConfirmation(); render();
     app.querySelector<HTMLElement>(`[data-focus-key="button:${key}"] button`)?.focus({ preventScroll: true });
   }
 });
-document.addEventListener('click', (event) => {
-  if (selectorOpen && surface === 'status' && event.target instanceof Node && event.target.isConnected && !app.querySelector('.status-selector')?.contains(event.target)) {
-    selectorOpen = false; selectorIndex = -1; render();
-  }
-});
+document.addEventListener('click', statusTargetView.outsideClick);
 
 host.onReady((ready) => {
   applyHostReady(ready, document.documentElement);
   const previousSurface = surface;
   surface = ready.surface;
   if (surface === 'popover') {
-    if (wifiOpen) closeWifi();
+    adbConnection.closeWifiIfOpen();
     if (!childInitialized) { childInitialized = true; childDirectory = ready.directory; mountProjectPopover(host, app, ready); }
     else if (ready.directory !== childDirectory) void host.close().catch(() => {});
     return;
   }
   setDirectory(ready.directory);
   popoversAvailable = ready.features?.popovers === true;
-  if (surface === 'status') { resetConfirmation(); restartConfirmation = false; closePermissions(); closeDeviceTools(); if (previousSurface !== 'status') clearAppDetails(); }
+  if (surface === 'status') { resetConfirmation(); adbConnection.resetRestart(); closePermissions(); closeDeviceTools(); if (previousSurface !== 'status') clearAppDetails(); }
   deviceStorage = ready.features?.deviceStorage === true;
   if (surface === 'status' && logcat) { logcat.dispose(); logcat = null; mode = 'target'; }
   else logcat?.reconnect();
@@ -989,8 +676,8 @@ host.onReady((ready) => {
   if (!started) {
     started = true;
     model.subscribe((next) => {
-      if (state && state.project?.id !== next.project?.id && wifiOpen) closeWifi();
-      if (mode === 'permissions' && !permissionTargetMatches(next)) closePermissions();
+      if (state && state.project?.id !== next.project?.id) adbConnection.closeWifiIfOpen();
+      if (mode === 'permissions' && !permissions.matches(next)) closePermissions();
       if (state && (state.project?.id !== next.project?.id || state.target?.serial !== next.target?.serial || state.target?.packageName !== next.target?.packageName)) deepLinkDraft = '';
       if (confirmation && !matchesConfirmation(confirmation, next)) resetConfirmation();
       if (preparing && state && (state.project?.id !== next.project?.id || state.target?.serial !== next.target?.serial || state.target?.packageName !== next.target?.packageName)) resetConfirmation();
@@ -999,7 +686,7 @@ host.onReady((ready) => {
         confirmedProjectId = next.project.id;
       }
       if (next.project && projectId !== next.project.id) {
-        if (projectId !== null) { closeWifi(); clearSearch(); contextVersion++; }
+        if (projectId !== null) { adbConnection.closeWifi(); clearSearch(); contextVersion++; }
         projectId = next.project.id;
       }
       const sameContext = state?.project?.id === next.project?.id && state?.target?.serial === next.target?.serial && state?.target?.packageName === next.target?.packageName;

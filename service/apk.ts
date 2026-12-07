@@ -3,15 +3,15 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, open, rm, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { APK_CHUNK_BYTES, APK_MAX_BYTES, type ApkJobStatus } from "../shared/protocol";
+import { ANDROID_USER_CHANGED, APK_CHUNK_BYTES, APK_MAX_BYTES, TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED, readTransportSnapshot, type ApkJobStatus, type TransportSnapshot } from "../shared/protocol";
+import type { Controller } from "./controller";
 import { SafeError, type Executor } from "./executor";
 
-type DeviceUser = { file: string; serial: string; userId: number };
-type TerminalStatus = Extract<ApkJobStatus, { state: "failed" }> | { state: "installed" };
+type TerminalStatus = Extract<ApkJobStatus, { state: "failed" }> | { state: "installed" | "outcome-unknown" };
 type Job = {
   id: string;
   serial: string;
-  userId: number;
+  snapshot: TransportSnapshot;
   size: number;
   offset: number;
   signature: Buffer;
@@ -35,10 +35,6 @@ function object(input: unknown): Record<string, unknown> {
   return input as Record<string, unknown>;
 }
 
-function validUserId(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
 function decodeChunk(value: unknown): Buffer {
   const invalid = () => new SafeError("Invalid APK chunk.");
   if (typeof value !== "string" || value.length === 0 || value.length > 4 * Math.ceil(APK_CHUNK_BYTES / 3)) throw invalid();
@@ -54,7 +50,7 @@ export class ApkInstaller {
 
   constructor(private options: {
     executor: Executor;
-    resolveDeviceUser: (serial: unknown, expected?: number) => Promise<DeviceUser>;
+    transport: Pick<Controller, "transportTarget" | "assertTransportGeneration" | "reserveProtectedOperation">;
     onInstalled: () => void;
     uploadTtlMs?: number;
     installTimeoutMs?: number;
@@ -62,27 +58,31 @@ export class ApkInstaller {
     removeTemporaryDirectory?: (directory: string) => Promise<void>;
   }) {}
 
-  async target(serial: unknown): Promise<{ userId: number }> {
+  async target(serial: unknown): Promise<TransportSnapshot> {
     if (this.closed) throw new SafeError("The APK installer is unavailable.");
-    const { userId } = await this.resolveTarget(serial);
-    return { userId };
+    const { snapshot } = await this.options.transport.transportTarget(serial);
+    this.options.transport.assertTransportGeneration(snapshot.generation);
+    return snapshot;
   }
 
   async start(input: unknown): Promise<{ id: string }> {
-    const { serial, userId, size } = object(input);
-    if (typeof serial !== "string" || !validUserId(userId)) throw new SafeError("Invalid APK installation target.");
+    const { serial, snapshot: rawSnapshot, size } = object(input);
+    const snapshot = readTransportSnapshot(rawSnapshot);
+    if (typeof serial !== "string" || !snapshot) throw new SafeError("Invalid APK installation target.");
     if (typeof size !== "number" || !Number.isSafeInteger(size) || size < zipSignature.length || size > APK_MAX_BYTES) {
       throw new SafeError("Invalid APK size.");
     }
     if (this.closed) throw new SafeError("The APK installer is unavailable.");
+    this.options.transport.assertTransportGeneration(snapshot.generation);
     if (this.active) throw new SafeError("An APK upload or install is already in progress.");
 
-    const job: Job = { id: randomUUID(), serial, userId, size, offset: 0, signature: Buffer.alloc(zipSignature.length), phase: "preparing" };
+    const job: Job = { id: randomUUID(), serial, snapshot, size, offset: 0, signature: Buffer.alloc(zipSignature.length), phase: "preparing" };
     this.active = job;
     const setup = this.prepare(job);
     job.pending = setup;
     try {
       await setup;
+      this.options.transport.assertTransportGeneration(snapshot.generation);
       job.pending = undefined;
       return { id: job.id };
     } catch (error) {
@@ -91,16 +91,9 @@ export class ApkInstaller {
     }
   }
 
-  private async resolveTarget(serial: unknown, expected?: number): Promise<DeviceUser> {
-    const target = await this.options.resolveDeviceUser(serial, expected);
-    if (target.serial !== serial || !validUserId(target.userId) || (expected !== undefined && target.userId !== expected)) {
-      throw new SafeError("The APK installation target has changed.");
-    }
-    return target;
-  }
-
   private async prepare(job: Job): Promise<void> {
-    await this.resolveTarget(job.serial, job.userId);
+    await this.options.transport.transportTarget(job.serial, job.snapshot);
+    this.options.transport.assertTransportGeneration(job.snapshot.generation);
     if (this.closed) throw new SafeError("The APK installer is unavailable.");
     job.directory = await mkdtemp(join(tmpdir(), "adb-hub-apk-"));
     job.path = join(job.directory, `${job.id}.apk`);
@@ -146,12 +139,18 @@ export class ApkInstaller {
 
   commit(id: unknown): { state: "installing" } {
     const job = this.getUpload(id);
+    try { this.options.transport.assertTransportGeneration(job.snapshot.generation); }
+    catch (error) {
+      void this.dispose(job).catch(() => {});
+      throw error;
+    }
     if (job.pending || job.offset !== job.size) throw new SafeError("The APK upload is incomplete.");
     if (!job.signature.equals(zipSignature)) throw new SafeError("The upload does not have an APK ZIP signature.");
 
+    const release = this.options.transport.reserveProtectedOperation(job.snapshot);
     job.phase = "installing";
     clearTimeout(job.timer);
-    const install = this.install(job);
+    const install = this.install(job).finally(release);
     job.pending = install;
     void install.then(status => {
       if (!this.closed) this.remember(job.id, status);
@@ -243,28 +242,33 @@ export class ApkInstaller {
 
   private async install(job: Job): Promise<TerminalStatus> {
     if (!job.path) return { state: "failed", message: "The APK upload is no longer available." };
-    let target: DeviceUser;
-    try { target = await this.resolveTarget(job.serial, job.userId); }
-    catch { return { state: "failed", message: "Could not verify the selected device and Android user for installation." }; }
+    let file: string;
+    try { ({ file } = await this.options.transport.transportTarget(job.serial, job.snapshot, true)); }
+    catch (error) {
+      const message = error instanceof SafeError && [TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED, ANDROID_USER_CHANGED].includes(error.message)
+        ? error.message : "Could not verify the selected device and Android user for installation.";
+      return { state: "failed", message };
+    }
     if (this.closed) return { state: "failed", message: "The APK installer is unavailable." };
 
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = this.options.executor(target.file, ["-s", job.serial, "install", "--no-incremental", "-R", "--user", String(job.userId), job.path]);
+      child = this.options.executor(file, ["-t", job.snapshot.transportId, "install", "--no-incremental", "-R", "--user", String(job.snapshot.userId), job.path]);
     } catch { return { state: "failed", message: "Could not start adb." }; }
 
     return new Promise(resolve => {
-      let stdout = "", bytes = 0, stopped: string | undefined;
-      const stop = (message: string) => {
+      let stdout = "", bytes = 0, stopped: string | undefined, outcomeUnknown = false;
+      const stop = (message: string, unknown = false) => {
         if (stopped) return;
         stopped = message;
+        outcomeUnknown = unknown;
         child.kill("SIGKILL");
       };
       job.stopInstall = () => stop("The APK installer is unavailable.");
-      const timer = setTimeout(() => stop("adb install timed out; check the device for the result."), this.options.installTimeoutMs ?? 120_000);
+      const timer = setTimeout(() => stop("adb install timed out; check the device for the result.", true), this.options.installTimeoutMs ?? 120_000);
       const count = (chunk: Buffer) => {
         bytes += chunk.length;
-        if (bytes > maxInstallOutputBytes) stop("The adb install response exceeds the size limit.");
+        if (bytes > maxInstallOutputBytes) stop("The adb install response exceeds the size limit.", true);
       };
       child.stdout.on("data", (chunk: Buffer) => { count(chunk); if (!stopped) stdout += chunk.toString(); });
       child.stderr.on("data", count);
@@ -272,7 +276,8 @@ export class ApkInstaller {
       child.once("close", code => {
         clearTimeout(timer);
         job.stopInstall = undefined;
-        if (!stopped && code === 0 && stdout.split(/\r?\n/).includes("Success")) resolve({ state: "installed" });
+        if (outcomeUnknown) resolve({ state: "outcome-unknown" });
+        else if (!stopped && code === 0 && stdout.split(/\r?\n/).includes("Success")) resolve({ state: "installed" });
         else resolve({ state: "failed", message: stopped ?? "adb could not install the APK without replacing an existing app." });
       });
     });

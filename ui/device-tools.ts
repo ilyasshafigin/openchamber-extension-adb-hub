@@ -1,10 +1,11 @@
 import type { HostClient } from '@openchamber/sdk';
 import { mountButton } from '@openchamber/sdk/ui';
-import { copyScreenshot, installApk, readApkUser, takeScreenshot } from '../shared/device-tools';
-import { APK_MAX_BYTES, type DeviceScreenshot } from '../shared/protocol';
+import { ApkTargetChanged, copyScreenshot, installApk, readApkTarget, takeScreenshot } from '../shared/device-tools';
+import { APK_MAX_BYTES, type DeviceScreenshot, type TransportSnapshot } from '../shared/protocol';
 import { mountBackButton } from './back-button';
 
 type Phase = 'idle' | 'screenshot' | 'checking' | 'uploading' | 'installing' | 'cancelling';
+const replaceApkLabel = 'Replace APK';
 
 export class DeviceToolsView {
   private root = document.createElement('section');
@@ -15,7 +16,7 @@ export class DeviceToolsView {
   private copying = false;
   private screenshotError = '';
   private file: File | null = null;
-  private userId: number | null = null;
+  private apkTarget: TransportSnapshot | null = null;
   private message = '';
   private error = false;
   private sent = 0;
@@ -67,31 +68,37 @@ export class DeviceToolsView {
 
   private async choose(file: File | null): Promise<void> {
     if (this.phase !== 'idle' || !this.isCurrent()) return;
-    const version = ++this.epoch; this.file = null; this.userId = null; this.message = ''; this.error = false;
+    const version = ++this.epoch; this.file = null; this.apkTarget = null; this.message = ''; this.error = false;
     if (!file) { this.paint(); return; }
     if (!file.name.toLowerCase().endsWith('.apk') || file.size <= 0 || file.size > APK_MAX_BYTES) {
       this.error = true; this.message = 'Choose an APK file up to 128 MiB.'; this.paint(); return;
     }
     this.file = file; this.phase = 'checking'; this.paint();
-    try { const user = await readApkUser(this.host, this.serial, () => this.active(version)); if (this.active(version)) this.userId = user; }
+    try { const target = await readApkTarget(this.host, this.serial, () => this.active(version)); if (this.active(version)) this.apkTarget = target; }
     catch (error) { if (this.active(version)) { this.error = true; this.message = error instanceof Error ? error.message : 'Could not check Android user.'; } }
     finally { if (this.active(version)) { this.phase = 'idle'; this.paint(); } }
   }
 
   private async install(): Promise<void> {
-    if (this.phase !== 'idle' || !this.file || this.userId === null || !this.isCurrent()) return;
-    const version = ++this.epoch; const file = this.file; const userId = this.userId;
+    if (this.phase !== 'idle' || !this.file || !this.apkTarget || !this.isCurrent()) return;
+    const version = ++this.epoch; const file = this.file; const snapshot = this.apkTarget;
     this.phase = 'uploading'; this.sent = 0; this.total = file.size; this.error = false; this.message = ''; this.paint();
     try {
-      const result = await installApk(this.host, file, { serial: this.serial, userId }, () => this.active(version), (progress) => {
+      const result = await installApk(this.host, file, { serial: this.serial, snapshot }, () => this.active(version), (progress) => {
         if (!this.active(version)) return;
         this.phase = progress.phase;
         if (progress.phase === 'uploading') { this.sent = progress.sent; this.total = progress.total; }
         this.paint();
       });
-      if (this.active(version) && result === 'installed') { this.message = 'APK installed.'; this.file = null; this.userId = null; }
+      if (this.active(version) && result === 'installed') { this.message = 'APK installed.'; this.file = null; this.apkTarget = null; }
     } catch (error) {
-      if (this.active(version)) { this.error = true; this.message = error instanceof Error ? error.message : 'Could not install APK.'; }
+      if (this.active(version)) {
+        this.error = true;
+        if (error instanceof ApkTargetChanged) {
+          this.apkTarget = null;
+          this.message = `The installation target changed. Click “${replaceApkLabel}” and select the APK again.`;
+        } else this.message = error instanceof Error ? error.message : 'Could not install APK.';
+      }
     } finally {
       if (this.active(version)) { this.phase = 'idle'; this.paint(); }
       else if (this.isCurrent() && (this.phase as Phase) === 'cancelling') { this.phase = 'idle'; this.message = 'Upload cancelled.'; this.paint(); }
@@ -122,17 +129,17 @@ export class DeviceToolsView {
     const install = this.element('section', 'device-tool-section');
     install.append(this.element('h2', '', 'Install APK'));
     install.append(this.element('p', 'device-tool-hint', 'Choose a local APK. Existing apps will not be replaced.'));
-    const label = this.element('label', 'apk-file-label', this.file ? 'Replace APK' : 'Choose APK');
+    const label = this.element('label', 'apk-file-label', this.file ? replaceApkLabel : 'Choose APK');
     const input = this.element('input', 'apk-file'); input.type = 'file'; input.accept = '.apk,application/vnd.android.package-archive'; input.disabled = this.phase !== 'idle';
-    input.setAttribute('aria-label', this.file ? 'Replace APK' : 'Choose APK');
+    input.setAttribute('aria-label', this.file ? replaceApkLabel : 'Choose APK');
     input.addEventListener('change', () => void this.choose(input.files?.[0] ?? null)); label.append(input); install.append(label);
     if (this.file) {
       install.append(this.element('p', 'apk-file-detail', `${this.file.name} · ${(this.file.size / 1024 / 1024).toFixed(2)} MiB`));
-      install.append(this.element('p', 'apk-file-detail', `${this.serial} · ${this.userId === null ? (this.phase === 'checking' ? 'Checking Android user…' : 'Android user unavailable') : `Android user ${this.userId}`}`));
-      if (this.phase === 'idle') this.button(install, 'Remove file', () => { this.epoch++; this.file = null; this.userId = null; this.message = ''; this.paint(); });
+      install.append(this.element('p', 'apk-file-detail', `${this.serial} · ${this.apkTarget === null ? (this.phase === 'checking' ? 'Checking Android user…' : 'Android user unavailable') : `Android user ${this.apkTarget.userId}`}`));
+      if (this.phase === 'idle') this.button(install, 'Remove file', () => { this.epoch++; this.file = null; this.apkTarget = null; this.message = ''; this.paint(); });
     }
     const controls = this.element('div', 'device-tool-actions');
-    this.button(controls, 'Install', () => void this.install(), this.phase !== 'idle' || !this.file || this.userId === null, true);
+    this.button(controls, 'Install', () => void this.install(), this.phase !== 'idle' || !this.file || !this.apkTarget, true);
     if (this.phase === 'uploading') this.button(controls, 'Cancel upload', () => { this.epoch++; this.phase = 'cancelling'; this.paint(); });
     install.append(controls);
     if (this.phase === 'uploading') {

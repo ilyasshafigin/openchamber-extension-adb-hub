@@ -31,7 +31,7 @@ export function createAdbHubServer(options: {
   const packagesChanged = () => { void Promise.resolve().then(() => options.emit(PACKAGES_CHANGED)).catch(() => {}); };
   const installer = new ApkInstaller({
     executor: options.executor,
-    resolveDeviceUser: (serial, expected) => controller.deviceUser(serial, expected),
+    transport: controller,
     onInstalled: packagesChanged,
   });
   const logcat = new LogcatController({ executor: options.executor, emit: options.emit, pollMs: options.logcatPollMs, captureExecutable: target => controller.captureExecutable(target) });
@@ -49,7 +49,9 @@ export function createAdbHubServer(options: {
       }
       if (req.method === "GET" && url.pathname === "/packages") { reply(200, { packages: await controller.packages(url.searchParams.get("serial")) }); return; }
       if (req.method === "GET" && url.pathname === "/action-target") {
-        reply(200, await controller.actionTarget({ serial: url.searchParams.get("serial"), packageName: url.searchParams.get("packageName") })); return;
+        const snapshot = await controller.actionTarget({ serial: url.searchParams.get("serial"), packageName: url.searchParams.get("packageName") });
+        controller.assertTransportGeneration(snapshot.generation);
+        reply(200, snapshot); return;
       }
       if (req.method === "GET" && url.pathname === "/permissions") {
         reply(200, await controller.permissions({ serial: url.searchParams.get("serial"), packageName: url.searchParams.get("packageName") })); return;
@@ -57,7 +59,11 @@ export function createAdbHubServer(options: {
       if (req.method === "GET" && url.pathname === "/app-details") {
         reply(200, await controller.appDetails({ serial: url.searchParams.get("serial"), packageName: url.searchParams.get("packageName") })); return;
       }
-      if (req.method === "GET" && url.pathname === "/apk/target") { reply(200, await installer.target(url.searchParams.get("serial"))); return; }
+      if (req.method === "GET" && url.pathname === "/apk/target") {
+        const snapshot = await installer.target(url.searchParams.get("serial"));
+        controller.assertTransportGeneration(snapshot.generation);
+        reply(200, snapshot); return;
+      }
       if (req.method === "GET" && url.pathname === "/apk/status") { reply(200, installer.status(url.searchParams.get("id"))); return; }
       if (req.method === "GET" && url.pathname === "/logcat/state") { reply(200, logcat.snapshot()); return; }
       if (req.method !== "POST" || !["/adb/restart-server", "/adb/reconnect-offline", "/adb/wifi/pair", "/adb/wifi/connect", "/actions", "/permissions/settings", "/permissions/change", "/deep-links/open", "/screenshot", "/screenshot/copy", "/apk/start", "/apk/chunk", "/apk/commit", "/apk/cancel", "/selection-changed", "/project-apps-changed", "/logcat/start", "/logcat/stop", "/logcat/clear"].includes(url.pathname)) { reply(404, { message: "Route not found." }); req.resume(); return; }
@@ -123,9 +129,11 @@ export function createAdbHubServer(options: {
       } else if (url.pathname === "/selection-changed" || url.pathname === "/project-apps-changed") {
         if (Object.keys(body).length) throw new SafeError("Expected an empty object.");
         await options.emit(url.pathname === "/selection-changed" ? SELECTION_CHANGED : PROJECT_APPS_CHANGED);
-      } else {
-        await controller.action(body.action, { serial: body.serial, packageName: body.packageName }, body.userId);
+      } else if (url.pathname === "/actions") {
+        await controller.action(body.action, { serial: body.serial, packageName: body.packageName }, body.snapshot);
         if (body.action === "uninstall") packagesChanged();
+      } else {
+        reply(404, { message: "Route not found." }); return;
       }
       reply(200, { ok: true });
     } catch (error) { reply(error instanceof CaptureConflict ? 409 : error instanceof SafeError ? 400 : 500, { message: error instanceof SafeError ? error.message : "Request failed." }); }

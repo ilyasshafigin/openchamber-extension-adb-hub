@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
-import type { Action, AdbRecovery, AppDetails, Device, PermissionSnapshot, Target } from "../shared/protocol";
+import { ANDROID_USER_CHANGED, TRANSPORT_BUSY, TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED, isTransportId, readTransportSnapshot, type Action, type AdbRecovery, type AppDetails, type Device, type PermissionSnapshot, type Target, type TransportSnapshot } from "../shared/protocol";
 import { isUnsupportedComponentsOption, parseAppDetails } from "./app-details";
 import { AdbTimeout, AdbUnavailable, Commands, SafeError, type Executor } from "./executor";
 import { isPermissionName, parsePermissions } from "./permissions-parser";
@@ -50,20 +51,27 @@ function wifiEndpoint(value: string): string | undefined {
 
 export class Controller {
   private commands: Commands;
+  private generation = randomUUID();
+  private protectedOperations = 0;
+  private restarting = false;
   constructor(executor: Executor) { this.commands = new Commands(executor); }
   shutdown() { this.commands.shutdown(); }
 
-  private parseDevices(output: string): Device[] {
+  private parseDevices(output: string) {
     return output.split(/\r?\n/).slice(1).flatMap(line => {
       const match = line.trim().match(/^(\S+)\s+(device|offline|unauthorized|no permissions)(?:\s+(.*))?$/);
       if (!match) return [];
       try { serial(match[1]); } catch { return []; }
       const model = match[3]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
-      return [{ serial: match[1]!, label: model || match[1]!, state: match[2]! }];
+      const device: Device = { serial: match[1]!, label: model || match[1]!, state: match[2]! };
+      const fields = match[3]?.split(/\s+/) ?? [];
+      // ADB appends the ID as the final field of the long listing.
+      const transportId = fields.at(-1)?.match(/^transport_id:(.*)$/)?.[1];
+      return [{ device, transportId, reportsTransport: fields.some(field => field.startsWith("transport_id:")) }];
     });
   }
   async devices(): Promise<Device[]> {
-    return this.parseDevices(await this.commands.run(["devices", "-l"]));
+    return this.parseDevices(await this.commands.run(["devices", "-l"])).map(row => row.device);
   }
   private async wifiCommand(command: "pair" | "connect", value: unknown, code?: string) {
     const address = typeof value === "string" ? wifiEndpoint(value) : undefined;
@@ -104,15 +112,30 @@ export class Controller {
       catch { throw new SafeError("Could not reconnect offline devices."); }
       return;
     }
-    let file: string;
-    try { ({ file } = await this.commands.runSelected(["kill-server"])); }
-    catch { throw new SafeError("Could not stop the ADB server."); }
-    try { await this.commands.run(["start-server"], file); }
-    catch { throw new SafeError("ADB server stopped, but could not be started."); }
+    if (this.protectedOperations > 0) throw new SafeError(TRANSPORT_BUSY);
+    if (this.restarting) throw new SafeError("ADB recovery is in progress.");
+    this.restarting = true;
+    this.generation = randomUUID();
+    try {
+      let file: string;
+      try { ({ file } = await this.commands.runSelected(["kill-server"], undefined, true)); }
+      catch { throw new SafeError("Could not stop the ADB server."); }
+      try { await this.commands.run(["start-server"], file, true); }
+      catch { throw new SafeError("ADB server stopped, but could not be started."); }
+    } finally { this.restarting = false; }
+  }
+  assertTransportGeneration(generation: string): void {
+    if (generation !== this.generation) throw new SafeError(TRANSPORT_TARGET_CHANGED);
+    if (this.restarting) throw new SafeError("ADB recovery is in progress.");
+  }
+  reserveProtectedOperation(snapshot: TransportSnapshot): () => void {
+    this.assertTransportGeneration(snapshot.generation);
+    this.protectedOperations++;
+    return () => { this.protectedOperations--; };
   }
   private async ready(deviceSerial: string) {
     const { file, output } = await this.commands.runSelected(["devices", "-l"]);
-    if (!this.parseDevices(output).some(device => device.serial === deviceSerial && device.state === "device")) throw new SafeError("Device is not ready.");
+    if (!this.parseDevices(output).some(({ device }) => device.serial === deviceSerial && device.state === "device")) throw new SafeError("Device is not ready.");
     return file;
   }
   async readyDevice(value: unknown): Promise<{ file: string; serial: string }> {
@@ -140,11 +163,15 @@ export class Controller {
   }
   async deviceUser(value: unknown, expectedUserId?: number): Promise<{ file: string; serial: string; userId: number }> {
     const { file, serial: deviceSerial } = await this.readyDevice(value);
-    const currentUser = (await this.commands.run(["-s", deviceSerial, "shell", "am", "get-current-user"], file)).trim();
+    const userId = await this.currentUser(["-s", deviceSerial], file, expectedUserId);
+    return { file, serial: deviceSerial, userId };
+  }
+  private async currentUser(selector: string[], file: string, expectedUserId?: number, waitForClose = false) {
+    const currentUser = (await this.commands.run([...selector, "shell", "am", "get-current-user"], file, waitForClose)).trim();
     const userId = Number(currentUser);
     if (!/^\d+$/.test(currentUser) || !Number.isSafeInteger(userId)) throw new SafeError("Could not determine the current Android user.");
-    if (expectedUserId !== undefined && userId !== expectedUserId) throw new SafeError("The current Android user has changed.");
-    return { file, serial: deviceSerial, userId };
+    if (expectedUserId !== undefined && userId !== expectedUserId) throw new SafeError(ANDROID_USER_CHANGED);
+    return userId;
   }
   private async verifiedActionTarget(deviceSerial: string, pkg: string, expectedUserId?: number) {
     const { file, userId } = await this.deviceUser(deviceSerial, expectedUserId);
@@ -152,9 +179,36 @@ export class Controller {
     if (!installed.split(/\r?\n/).includes(`package:${pkg}`)) throw new SafeError("Package is not installed for the selected Android user.");
     return { file, userId };
   }
-  async actionTarget(target: { serial: unknown; packageName: unknown }) {
-    const { userId } = await this.verifiedActionTarget(serial(target.serial), packageName(target.packageName));
-    return { userId };
+  async transportTarget(value: unknown, expected?: TransportSnapshot, waitForClose = false) {
+    const deviceSerial = serial(value), generation = expected?.generation ?? this.generation;
+    this.assertTransportGeneration(generation);
+    const { file, output } = await this.commands.runSelected(["devices", "-l"], undefined, waitForClose);
+    this.assertTransportGeneration(generation);
+    const rows = this.parseDevices(output);
+    const matching = rows.filter(({ device }) => device.serial === deviceSerial);
+    const row = matching[0];
+    if (matching.length !== 1 || row?.device.state !== "device") {
+      throw new SafeError(expected || matching.length > 1 ? TRANSPORT_TARGET_CHANGED : "Device is not ready.");
+    }
+    if (!rows.some(row => row.reportsTransport)) throw new SafeError(TRANSPORT_UPDATE_REQUIRED);
+    const { transportId } = row;
+    if (!isTransportId(transportId) || (expected && expected.transportId !== transportId) ||
+        rows.some(other => other !== row && other.transportId === transportId)) throw new SafeError(TRANSPORT_TARGET_CHANGED);
+    const userId = await this.currentUser(["-t", transportId], file, expected?.userId, waitForClose);
+    this.assertTransportGeneration(generation);
+    return { file, snapshot: { userId, transportId, generation } };
+  }
+  private async protectedActionTarget(deviceSerial: string, pkg: string, expected?: TransportSnapshot) {
+    const { file, snapshot } = await this.transportTarget(deviceSerial, expected, !!expected);
+    this.assertTransportGeneration(snapshot.generation);
+    const selector = ["-t", snapshot.transportId, "shell", "pm"];
+    const installed = await this.commands.run([...selector, "list", "packages", "-3", "--user", String(snapshot.userId)], file, !!expected);
+    this.assertTransportGeneration(snapshot.generation);
+    if (!installed.split(/\r?\n/).includes(`package:${pkg}`)) throw new SafeError("Package is not installed for the selected Android user.");
+    return { file, snapshot, selector };
+  }
+  async actionTarget(target: { serial: unknown; packageName: unknown }): Promise<TransportSnapshot> {
+    return (await this.protectedActionTarget(serial(target.serial), packageName(target.packageName))).snapshot;
   }
   async appDetails(target: { serial: unknown; packageName: unknown }): Promise<AppDetails> {
     const deviceSerial = serial(target.serial), pkg = packageName(target.packageName);
@@ -216,14 +270,18 @@ export class Controller {
       ], file);
     } catch { throw new SafeError("Could not open the link in the selected app. Check that the app supports this link and the device is connected."); }
   }
-  async action(action: unknown, target: { serial: unknown; packageName: unknown }, userId?: unknown) {
+  async action(action: unknown, target: { serial: unknown; packageName: unknown }, input?: unknown) {
     const deviceSerial = serial(target.serial), pkg = packageName(target.packageName);
     if (action === "clear-data" || action === "uninstall") {
-      if (typeof userId !== "number" || !Number.isSafeInteger(userId) || userId < 0) throw new SafeError("Invalid Android user ID.");
-      const { file } = await this.verifiedActionTarget(deviceSerial, pkg, userId);
-      const command = action === "clear-data" ? "clear" : "uninstall";
-      const output = await this.commands.run(["-s", deviceSerial, "shell", "pm", command, "--user", String(userId), pkg], file);
-      if (!/^Success(?:\r?\n)?$/.test(output)) throw new SafeError("The adb command failed.");
+      const snapshot = readTransportSnapshot(input);
+      if (!snapshot) throw new SafeError("Invalid ADB target snapshot.");
+      const release = this.reserveProtectedOperation(snapshot);
+      try {
+        const { file, selector } = await this.protectedActionTarget(deviceSerial, pkg, snapshot);
+        const command = action === "clear-data" ? "clear" : "uninstall";
+        const output = await this.commands.run([...selector, command, "--user", String(snapshot.userId), pkg], file, true);
+        if (!/^Success(?:\r?\n)?$/.test(output)) throw new SafeError("The adb command failed.");
+      } finally { release(); }
       return;
     }
     if (action !== "launch" && action !== "stop" && action !== "restart") throw new SafeError("Invalid action.");

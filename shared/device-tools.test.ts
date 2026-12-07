@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { HostClient } from '@openchamber/sdk';
-import { copyScreenshot, installApk, readApkUser, takeScreenshot } from './device-tools';
-import { APK_CHUNK_BYTES, APK_MAX_BYTES, SCREENSHOT_MAX_BYTES } from './protocol';
+import { ApkTargetChanged, copyScreenshot, installApk, readApkTarget, takeScreenshot } from './device-tools';
+import { ANDROID_USER_CHANGED, APK_CHUNK_BYTES, APK_MAX_BYTES, SCREENSHOT_MAX_BYTES, TRANSPORT_BUSY, TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED } from './protocol';
 
 type Request = Parameters<HostClient['serviceRequest']>[0];
 function fakeHost(handler: (request: Request) => unknown | Promise<unknown>) {
@@ -13,7 +13,8 @@ function fakeHost(handler: (request: Request) => unknown | Promise<unknown>) {
   return { host, calls };
 }
 const current = () => true;
-const target = { serial: 'device-1', userId: 10 };
+const snapshot = { userId: 10, transportId: '9223372036854775807', generation: '123e4567-e89b-42d3-a456-426614174000' };
+const target = { serial: 'device-1', snapshot };
 
 describe('Снимок экрана и пользователь APK', () => {
   test('возвращает только корректный ограниченный base64 и проверяет область', async () => {
@@ -44,12 +45,16 @@ describe('Снимок экрана и пользователь APK', () => {
     expect(await copyScreenshot(fake.host, copyId, () => false)).toBe(false);
   });
 
-  test('не возвращает устаревший результат и проверяет идентификатор пользователя', async () => {
+  test('проверяет весь снимок цели и не возвращает устаревший результат', async () => {
     let active = true;
-    const fake = fakeHost(() => { active = false; return { userId: 10 }; });
-    expect(await readApkUser(fake.host, target.serial, () => active)).toBeNull();
-    expect(await readApkUser(fakeHost(() => ({ userId: 10 })).host, target.serial, current)).toBe(10);
-    await expect(readApkUser(fakeHost(() => ({ userId: -1 })).host, target.serial, current)).rejects.toThrow('Could not read the Android user.');
+    const fake = fakeHost(() => { active = false; return snapshot; });
+    expect(await readApkTarget(fake.host, target.serial, () => active)).toBeNull();
+    expect(await readApkTarget(fakeHost(() => snapshot).host, target.serial, current)).toEqual(snapshot);
+    for (const invalid of [{ userId: 10 }, { ...snapshot, userId: -1 }, { ...snapshot, transportId: '9223372036854775808' }, { ...snapshot, generation: 'old' }, { ...snapshot, extra: true }]) {
+      await expect(readApkTarget(fakeHost(() => invalid).host, target.serial, current)).rejects.toThrow('Could not read the Android user.');
+    }
+    const oldAdb = { serviceRequest: async () => ({ status: 400, body: JSON.stringify({ message: TRANSPORT_UPDATE_REQUIRED }) }) } as Pick<HostClient, 'serviceRequest'>;
+    await expect(readApkTarget(oldAdb, target.serial, current)).rejects.toThrow(TRANSPORT_UPDATE_REQUIRED);
   });
 });
 
@@ -58,6 +63,7 @@ describe('Установка APK', () => {
     const chunks: number[] = [];
     const progress: unknown[] = [];
     const fake = fakeHost(request => {
+      if (request.path === '/apk/target') return snapshot;
       const body = request.body ? JSON.parse(request.body) : {};
       if (request.path === '/apk/start') { expect(body).toEqual({ ...target, size: APK_CHUNK_BYTES + 17 }); return { id: 'job' }; }
       if (request.path === '/apk/chunk') {
@@ -72,9 +78,10 @@ describe('Установка APK', () => {
       expect(request.query).toEqual({ id: 'job' });
       return { state: 'installed' };
     });
-    expect(await installApk(fake.host, new Blob([new Uint8Array(APK_CHUNK_BYTES + 17)]), target, current, p => progress.push(p))).toBe('installed');
+    const selected = await readApkTarget(fake.host, target.serial, current);
+    expect(await installApk(fake.host, new Blob([new Uint8Array(APK_CHUNK_BYTES + 17)]), { serial: target.serial, snapshot: selected! }, current, p => progress.push(p))).toBe('installed');
     expect(chunks).toEqual([APK_CHUNK_BYTES, 17]);
-    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/chunk', '/apk/commit', '/apk/status']);
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/target', '/apk/start', '/apk/chunk', '/apk/chunk', '/apk/commit', '/apk/status']);
     expect(progress).toEqual([{ phase: 'uploading', sent: 0, total: APK_CHUNK_BYTES + 17 }, { phase: 'uploading', sent: APK_CHUNK_BYTES, total: APK_CHUNK_BYTES + 17 }, { phase: 'uploading', sent: APK_CHUNK_BYTES + 17, total: APK_CHUNK_BYTES + 17 }, { phase: 'installing' }]);
   });
 
@@ -137,6 +144,42 @@ describe('Установка APK', () => {
       return { state: 'failed', message: 'secret' };
     });
     await expect(installApk(fake.host, new Blob(['x']), target, current, () => {})).rejects.toThrow('APK installation failed.');
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit', '/apk/status']);
+  });
+
+  test('только при подтверждённой смене цели сообщает UI, что нужно сбросить снимок, и не запрашивает новый', async () => {
+    for (const [path, state, message, changed] of [
+      ['/apk/start', null, TRANSPORT_TARGET_CHANGED, true],
+      ['/apk/commit', null, TRANSPORT_TARGET_CHANGED, true],
+      ['/apk/status', 'failed', TRANSPORT_TARGET_CHANGED, true],
+      ['/apk/status', 'failed', ANDROID_USER_CHANGED, true],
+      ['/apk/commit', null, TRANSPORT_BUSY, false],
+      ['/apk/status', 'failed', 'Installation failed', false],
+      ['/apk/status', 'outcome-unknown', TRANSPORT_TARGET_CHANGED, false],
+    ] as const) {
+      const calls: string[] = [];
+      const host = { serviceRequest: async (request: Request) => {
+        calls.push(request.path);
+        if (request.path === path) return { status: state ? 200 : 400, body: JSON.stringify(state ? { state, message } : { message }) };
+        const body = request.path === '/apk/start' ? { id: 'job' } : request.path === '/apk/chunk' ? { offset: 1 } : { ok: true };
+        return { status: 200, body: JSON.stringify(body) };
+      } } as Pick<HostClient, 'serviceRequest'>;
+      const error = await installApk(host, new Blob(['x']), target, current, () => {}).catch((error: unknown) => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error instanceof ApkTargetChanged).toBe(changed);
+      expect(calls).not.toContain('/apk/target');
+    }
+  });
+
+  test('показывает неизвестный результат без диагностики и не повторяет commit', async () => {
+    const fake = fakeHost(request => {
+      if (request.path === '/apk/start') return { id: 'job' };
+      if (request.path === '/apk/chunk') return { offset: 1 };
+      if (request.path === '/apk/commit') return { state: 'installing' };
+      return { state: 'outcome-unknown', message: 'private adb diagnostics' };
+    });
+    await expect(installApk(fake.host, new Blob(['x']), target, current, () => {}))
+      .rejects.toThrow('Installation could not be confirmed. Check the device before trying again.');
     expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit', '/apk/status']);
   });
 
