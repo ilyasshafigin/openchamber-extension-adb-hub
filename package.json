@@ -1,6 +1,6 @@
 {
   "name": "adb-hub",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Run Android app actions and view Logcat from OpenChamber",
   "license": "MIT",
   "repository": {
@@ -23,7 +23,7 @@
     "icon": "assets/icon.svg",
     "contributes": {
       "capabilities": ["sessions", "files"],
-      "panel": { "entry": "ui/index.html" },
+      "panel": { "entry": "ui/index.html", "mobile": true },
       "statusSection": { "entry": "ui/index.html", "title": "ADB", "height": 112, "requiresProject": true },
       "service": { "entry": "service/main.js", "runtime": "host", "keepRunning": true, "permissions": { "exec": ["adb", "osascript"] } }
     }
