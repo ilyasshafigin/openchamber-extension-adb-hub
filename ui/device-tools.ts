@@ -4,8 +4,8 @@ import { ApkTargetChanged, copyScreenshot, installApk, readApkTarget, takeScreen
 import { APK_MAX_BYTES, type DeviceScreenshot, type TransportSnapshot } from '../shared/protocol';
 import { mountBackButton } from './back-button';
 
-type Phase = 'idle' | 'screenshot' | 'checking' | 'uploading' | 'installing' | 'cancelling';
-const replaceApkLabel = 'Replace APK';
+type Phase = 'idle' | 'screenshot' | 'checking' | 'uploading' | 'confirming' | 'installing' | 'cancelling';
+const replaceApkLabel = 'Choose another APK';
 
 export class DeviceToolsView {
   private root = document.createElement('section');
@@ -21,6 +21,7 @@ export class DeviceToolsView {
   private error = false;
   private sent = 0;
   private total = 0;
+  private replacementResolver: ((replace: boolean) => void) | null = null;
 
   constructor(private host: HostClient, private serial: string, private deviceLabel: string, private current: () => boolean, private back: () => void) {
     this.root.className = 'device-tools';
@@ -29,7 +30,7 @@ export class DeviceToolsView {
 
   isCurrent(): boolean { return this.alive && this.current(); }
   mount(parent: HTMLElement): void { if (this.root.parentElement !== parent) parent.replaceChildren(this.root); }
-  dispose(): void { this.alive = false; this.epoch++; this.file = null; this.screenshot = null; this.root.remove(); }
+  dispose(): void { this.alive = false; this.epoch++; this.resolveReplacement(false); this.file = null; this.screenshot = null; this.root.remove(); }
   private active(version: number): boolean { return this.isCurrent() && this.epoch === version; }
   private element<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text = ''): HTMLElementTagNameMap[K] {
     const node = document.createElement(tag); node.className = className; node.textContent = text; return node;
@@ -38,6 +39,15 @@ export class DeviceToolsView {
     const root = this.element('div'); parent.append(root);
     mountButton(root, { label, size: 'sm', variant: primary ? 'default' : 'outline', disabled, onClick: action });
     const node = root.querySelector('button'); if (node) node.dataset.toolFocus = label;
+  }
+
+  private resolveReplacement(replace: boolean): void {
+    const resolve = this.replacementResolver;
+    if (!resolve) return;
+    this.replacementResolver = null;
+    const confirmed = replace && this.isCurrent();
+    if (this.isCurrent()) { this.phase = confirmed ? 'installing' : 'cancelling'; this.paint(); }
+    resolve(confirmed);
   }
 
   private async capture(): Promise<void> {
@@ -89,6 +99,13 @@ export class DeviceToolsView {
         this.phase = progress.phase;
         if (progress.phase === 'uploading') { this.sent = progress.sent; this.total = progress.total; }
         this.paint();
+      }, () => {
+        if (!this.active(version)) return Promise.resolve(false);
+        return new Promise<boolean>((resolve) => {
+          this.replacementResolver = resolve;
+          this.phase = 'confirming';
+          this.paint();
+        });
       });
       if (this.active(version) && result === 'installed') { this.message = 'APK installed.'; this.file = null; this.apkTarget = null; }
     } catch (error) {
@@ -105,9 +122,9 @@ export class DeviceToolsView {
     }
   }
 
-  private paint(): void {
+  private paint(restoreFocus?: string): void {
     if (!this.isCurrent()) return;
-    const focus = document.activeElement instanceof HTMLElement && this.root.contains(document.activeElement) ? document.activeElement.dataset.toolFocus : undefined;
+    const focus = restoreFocus ?? (document.activeElement instanceof HTMLElement && this.root.contains(document.activeElement) ? document.activeElement.dataset.toolFocus : undefined);
     const header = this.element('div', 'permissions-header');
     mountBackButton(header, this.back);
     header.append(this.element('h1', '', 'Device tools'));
@@ -115,20 +132,27 @@ export class DeviceToolsView {
     const screenshot = this.element('section', 'device-tool-section');
     screenshot.append(this.element('h2', '', 'Screenshot'));
     screenshot.append(this.element('p', 'device-tool-hint', 'Capture the current device screen. The preview stays in this panel.'));
-    this.button(screenshot, this.phase === 'screenshot' ? 'Capturing…' : 'Capture screenshot', () => void this.capture(), this.phase !== 'idle');
+    const screenshotControls = this.element('div', 'device-tool-actions screenshot-actions');
+    this.button(screenshotControls, this.phase === 'screenshot' ? 'Capturing…' : 'Capture screenshot', () => void this.capture(), this.phase !== 'idle');
+    if (this.screenshot) {
+      const previewControls = this.element('div', 'screenshot-preview-actions');
+      if (this.screenshot.copyId) this.button(previewControls, this.copying ? 'Copying…' : 'Copy PNG', () => void this.copy(), this.copying);
+      this.button(previewControls, 'Clear', () => {
+        this.screenshot = null;
+        this.screenshotError = '';
+        this.paint('Capture screenshot');
+      }, this.copying || this.phase !== 'idle');
+      screenshotControls.append(previewControls);
+    }
+    screenshot.append(screenshotControls);
     if (this.screenshotError) { const message = this.element('p', 'device-tool-message error', this.screenshotError); message.setAttribute('role', 'status'); screenshot.append(message); }
     if (this.screenshot) {
       const image = this.element('img', 'screenshot-preview'); image.src = `data:image/png;base64,${this.screenshot.pngBase64}`; image.alt = `Screenshot from ${this.deviceLabel}`;
       screenshot.append(image);
-      if (this.screenshot.copyId) {
-        const copy = this.element('div', 'screenshot-copy');
-        this.button(copy, this.copying ? 'Copying…' : 'Copy PNG', () => void this.copy(), this.copying);
-        screenshot.append(copy);
-      }
     }
     const install = this.element('section', 'device-tool-section');
     install.append(this.element('h2', '', 'Install APK'));
-    install.append(this.element('p', 'device-tool-hint', 'Choose a local APK. Existing apps will not be replaced.'));
+    install.append(this.element('p', 'device-tool-hint', 'Choose a local APK.'));
     const label = this.element('label', 'apk-file-label', this.file ? replaceApkLabel : 'Choose APK');
     const input = this.element('input', 'apk-file'); input.type = 'file'; input.accept = '.apk,application/vnd.android.package-archive'; input.disabled = this.phase !== 'idle';
     input.setAttribute('aria-label', this.file ? replaceApkLabel : 'Choose APK');
@@ -139,7 +163,12 @@ export class DeviceToolsView {
       if (this.phase === 'idle') this.button(install, 'Remove file', () => { this.epoch++; this.file = null; this.apkTarget = null; this.message = ''; this.paint(); });
     }
     const controls = this.element('div', 'device-tool-actions');
-    this.button(controls, 'Install', () => void this.install(), this.phase !== 'idle' || !this.file || !this.apkTarget, true);
+    if (this.phase === 'confirming') {
+      const warning = this.element('p', 'device-tool-message', 'An app with the same package ID is already installed.');
+      warning.setAttribute('role', 'status'); install.append(warning);
+      this.button(controls, 'Replace installed app', () => this.resolveReplacement(true), false, true);
+      this.button(controls, 'Cancel', () => this.resolveReplacement(false));
+    } else this.button(controls, 'Install', () => void this.install(), this.phase !== 'idle' || !this.file || !this.apkTarget, true);
     if (this.phase === 'uploading') this.button(controls, 'Cancel upload', () => { this.epoch++; this.phase = 'cancelling'; this.paint(); });
     install.append(controls);
     if (this.phase === 'uploading') {

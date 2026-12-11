@@ -789,6 +789,72 @@ function identity({ state: { instanceId, runId } }: Snapshot): CaptureIdentity {
 function log(pid: number, text: string) { return `01-01 12:34:56.789 ${pid} ${pid} I Test: ${text}\n`; }
 
 describe("Захват Logcat в HTTP-сервисе", () => {
+  test("симулятор использует закреплённый transport и только JDWP PID", async () => {
+    const fake = new FakeAdb();
+    fake.devices = "List of devices attached\nSERIAL device product:simulator_demo model:Virtual device:simulator transport_id:42\n";
+    fake.hold = args => args.includes("jdwp");
+    const hub = await serveLogcat(fake, 10);
+    const devices = await (await hub.request("/devices")).json() as { devices: { label: string }[] };
+    expect(devices.devices[0]?.label).toBe("Android Simulator (SERIAL)");
+    const start = hub.start();
+    const jdwp = await eventually(() => fake.held.find(proc => proc.args.includes("jdwp")), Boolean);
+    jdwp!.stdout.write("111\n");
+    const running = await start;
+    expect(jdwp!.signals).toContain("SIGTERM");
+    expect(running.state.pids).toEqual([111]);
+    const reader = fake.held.find(proc => proc.args.includes("logcat"))!;
+    expect(reader.args).toEqual(["-t", "42", "logcat", "-v", "threadtime", "-T", "1"]);
+    expect(fake.calls.filter(args => args.includes("packages"))).toEqual([
+      ["-t", "42", "shell", "pm", "list", "packages", "-3"],
+      ["-t", "42", "shell", "pm", "list", "packages", "-3"],
+    ]);
+    reader.stdout.write(log(999, "wrong") + log(111, "right"));
+    const shot = await eventually(hub.state, current => current.entries.length > 0);
+    expect(shot.entries.map(entry => [entry.processName, entry.text])).toEqual([["org.example", "right"]]);
+    await Bun.sleep(35);
+    expect(fake.calls.some(args => args.includes("ps"))).toBe(false);
+  });
+
+  test("неизвестный JDWP и изменившийся transport не открывают logcat", async () => {
+    for (const mode of ["unsupported", "malformed", "changed", "package", "missing"] as const) {
+      const fake = new FakeAdb();
+      fake.devices = `List of devices attached\nSERIAL device product:simulator_demo device:simulator${mode === "missing" ? "" : " transport_id:42"}\n`;
+      fake.hold = args => args.includes("jdwp") && ["changed", "package", "malformed"].includes(mode);
+      const hub = await serveLogcat(fake);
+      if (mode === "missing") {
+        const response = await hub.request("/logcat/start", target);
+        expect(response.status).toBe(400);
+      } else if (mode === "changed" || mode === "package" || mode === "malformed") {
+        const start = hub.start();
+        const jdwp = await eventually(() => fake.held.find(proc => proc.args.includes("jdwp")), Boolean);
+        if (mode === "changed") fake.devices = fake.devices.replace("transport_id:42", "transport_id:43");
+        if (mode === "package") fake.packages = "package:org.example.other\n";
+        if (mode === "malformed") jdwp!.close("not-a-pid\n");
+        else jdwp!.stdout.write("111\n");
+        const shot = await start;
+        expect(shot.state.status).toBe("error");
+        expect(shot.state.message).toBe(mode === "changed" ? TRANSPORT_TARGET_CHANGED : mode === "package"
+          ? "Package is not installed on the selected device."
+          : "Could not discover the simulator process. Use Android Simulator v0.42.0 or newer, then Stop and Start capture.");
+      } else {
+        const shot = await hub.start();
+        expect(shot.state.status).toBe("error");
+        expect(shot.state.message).toContain("v0.42.0");
+      }
+      expect(fake.calls.some(args => args.includes("logcat"))).toBe(false);
+    }
+  });
+
+  test("обычный emulator без обеих меток остаётся на ps", async () => {
+    const fake = new FakeAdb();
+    fake.devices = "List of devices attached\nSERIAL device product:simulator_demo model:Pixel device:generic transport_id:42\n";
+    const hub = await serveLogcat(fake);
+    expect((await hub.start()).state.pids).toEqual([111]);
+    expect(fake.calls.some(args => args.includes("ps"))).toBe(true);
+    expect(fake.calls.some(args => args.includes("jdwp"))).toBe(false);
+    expect(fake.calls.find(args => args.includes("logcat"))?.slice(0, 2)).toEqual(["-s", "SERIAL"]);
+  });
+
   test("резервирует старт до проверки устройства и сохраняет один reader", async () => {
     const fake = new FakeAdb(); fake.hold = args => args[0] === "devices";
     const hub = await serveLogcat(fake);

@@ -12,6 +12,7 @@ const fixture = Buffer.from([0x50, 0x4b, 0x03, 0x04, 1, 2, 3]);
 const serial = "device-1";
 const userId = 10;
 const snapshot = { userId, transportId: "7", generation: "123e4567-e89b-42d3-a456-426614174000" };
+const alreadyExists = "Failure [INSTALL_FAILED_ALREADY_EXISTS]";
 
 class FakeChild extends EventEmitter {
   stdout = new PassThrough();
@@ -19,7 +20,7 @@ class FakeChild extends EventEmitter {
   kills: string[] = [];
 
   kill(signal: string) { this.kills.push(signal); this.emit("close", null); }
-  close(code: number, stdout: string, stderr = "") {
+  close(code: number | null, stdout: string, stderr = "") {
     this.stdout.write(stdout);
     this.stderr.write(stderr);
     this.emit("close", code);
@@ -35,7 +36,7 @@ function deferred() {
 function harness(overrides: Partial<ConstructorParameters<typeof ApkInstaller>[0]> = {}) {
   const children: { file: string; args: string[]; child: FakeChild }[] = [];
   const checks: [unknown, TransportSnapshot | undefined, boolean | undefined][] = [];
-  const current = { serial, ...snapshot, file: "first-adb", gate: undefined as Promise<void> | undefined, installed: 0 };
+  const current = { serial, ...snapshot, file: "first-adb", simulator: false, gate: undefined as Promise<void> | undefined, installed: 0, reserved: 0 };
   const installer = new ApkInstaller({
     executor(file, args) {
       const child = new FakeChild();
@@ -46,16 +47,19 @@ function harness(overrides: Partial<ConstructorParameters<typeof ApkInstaller>[0
       async transportTarget(value, expected, waitForClose) {
         checks.push([value, expected, waitForClose]);
         await current.gate;
-        const { userId, transportId, generation, file } = current;
-        if (value !== current.serial || (expected && (userId !== expected.userId || transportId !== expected.transportId))) {
+        const { userId, transportId, generation, file, simulator } = current;
+        if (value !== current.serial || (expected && (userId !== expected.userId || transportId !== expected.transportId || generation !== expected.generation))) {
           throw new SafeError(TRANSPORT_TARGET_CHANGED);
         }
-        return { file, snapshot: { userId, transportId, generation } };
+        return { file, snapshot: { userId, transportId, generation }, simulator };
       },
       assertTransportGeneration(generation) {
         if (generation !== current.generation) throw new SafeError(TRANSPORT_TARGET_CHANGED);
       },
-      reserveProtectedOperation: () => () => {},
+      reserveProtectedOperation() {
+        current.reserved++;
+        return () => { current.reserved--; };
+      },
     },
     onInstalled() { current.installed++; },
     ...overrides,
@@ -81,6 +85,10 @@ function terminal(installer: ApkInstaller, id: string): Promise<ReturnType<ApkIn
     const status = installer.status(id);
     return status.state === "installed" || status.state === "failed" || status.state === "outcome-unknown" ? status : undefined;
   });
+}
+
+function replacementRequired(installer: ApkInstaller, id: string) {
+  return until(() => installer.status(id).state === "replacement-required" ? true : undefined);
 }
 
 function whenReady(start: () => Promise<{ id: string }>): Promise<{ id: string }> {
@@ -129,6 +137,141 @@ describe("Установка APK", () => {
       expect(installer.status(id)).toEqual({ state: "installed" });
       expect(installer.status(next.id)).toEqual({ state: "uploading" });
       expect(() => installer.commit(id)).toThrow();
+    } finally { await installer.shutdown(); }
+  });
+
+  test("требует явного подтверждения после точной ошибки в stderr и повторяет установку тем же файлом", async () => {
+    const { installer, checks, children, current, start, chunk } = harness();
+    try {
+      const { id } = await installer.start({ serial, snapshot, size: fixture.length, simulator: true });
+      await chunk(id, 0);
+      for (const replace of [true, "true", 1, false, null]) expect(() => installer.commit(id, replace)).toThrow();
+      expect(children).toHaveLength(0);
+      expect(installer.commit(id)).toEqual({ state: "installing" });
+      const first = await until(() => children[0]);
+      const path = first.args.at(-1)!;
+      expect(first.args).toEqual(["-t", snapshot.transportId, "install", "--no-incremental", "-R", "--user", String(userId), path]);
+      expect(current.reserved).toBe(1);
+      expect(() => installer.commit(id, true)).toThrow();
+      first.child.stderr.write(`Other output\nadb: failed to install ${path}: Failure [INSTALL_FAILED_AL`);
+      first.child.close(1, "Performing Streamed Install\n", "READY_EXISTS: private package detail]\r\n");
+      await replacementRequired(installer, id);
+      expect(installer.status(id)).toEqual({ state: "replacement-required" });
+      expect(current.reserved).toBe(0);
+      expect(current.installed).toBe(0);
+      expect(children).toHaveLength(1);
+      expect(await readFile(path)).toEqual(fixture);
+      await expect(start()).rejects.toThrow("already in progress");
+      await expect(chunk(id, 0)).rejects.toThrow();
+      expect(() => installer.commit(id)).toThrow();
+      expect(() => installer.commit("wrong-id", true)).toThrow();
+
+      current.file = "verified-adb";
+      expect(installer.commit(id, true)).toEqual({ state: "installing" });
+      expect(() => installer.commit(id, true)).toThrow();
+      const confirmed = await until(() => children[1]);
+      expect(current.reserved).toBe(1);
+      expect(confirmed.file).toBe("verified-adb");
+      expect(confirmed.args).toEqual(["-t", snapshot.transportId, "install", "--no-incremental", "-r", "--user", String(userId), path]);
+      expect(checks).toEqual([[serial, snapshot, undefined], [serial, snapshot, true], [serial, snapshot, true]]);
+      expect(await readFile(path)).toEqual(fixture);
+      confirmed.child.close(0, "Success\n");
+      expect(await terminal(installer, id)).toEqual({ state: "installed" });
+      expect(current.installed).toBe(1);
+      expect(current.reserved).toBe(0);
+      await whenReady(start);
+      await expect(stat(dirname(path))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally { await installer.shutdown(); }
+  });
+
+  test("устанавливает на Simulator с -r сразу, не публикуя признак Simulator в цели и не спрашивая при ошибке", async () => {
+    const { installer, children, current, upload, start } = harness();
+    try {
+      current.simulator = true;
+      expect(await installer.target(serial)).toEqual(snapshot);
+      const id = await upload();
+      installer.commit(id);
+      const { args, child } = await until(() => children[0]);
+      expect(args).toEqual(["-t", snapshot.transportId, "install", "--no-incremental", "-r", "--user", String(userId), args.at(-1)!]);
+      child.close(1, alreadyExists);
+      expect(await terminal(installer, id)).toEqual({ state: "failed", message: "adb could not install the APK." });
+      expect(current.installed).toBe(0);
+      await whenReady(start);
+      expect(children).toHaveLength(1);
+    } finally { await installer.shutdown(); }
+  });
+
+  test("после подтверждения не запрашивает замену снова и не сохраняет файл при ошибке", async () => {
+    const { installer, children, current, upload, start } = harness();
+    try {
+      const id = await upload();
+      installer.commit(id);
+      const { args, child } = await until(() => children[0]);
+      child.close(1, alreadyExists);
+      await replacementRequired(installer, id);
+      installer.commit(id, true);
+      const { child: confirmed } = await until(() => children[1]);
+      confirmed.close(1, "", alreadyExists);
+      expect(await terminal(installer, id)).toEqual({ state: "failed", message: "adb could not install the APK." });
+      expect(() => installer.commit(id, true)).toThrow();
+      expect(current.installed).toBe(0);
+      await whenReady(start);
+      await expect(stat(dirname(args.at(-1)!))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(children).toHaveLength(2);
+    } finally { await installer.shutdown(); }
+  });
+
+  test("не запускает замену и удаляет файл, если после первого запуска изменилась цель", async () => {
+    const { installer, children, current, start, chunk } = harness();
+    try {
+      const changes = [{ userId: 11 }, { serial: "device-2" }, { transportId: "8" }, { generation: "new-generation" }] as const;
+      for (const [index, change] of changes.entries()) {
+        Object.assign(current, { serial, ...snapshot });
+        const { id } = await whenReady(start);
+        await chunk(id, 0);
+        installer.commit(id);
+        const { args, child } = await until(() => children[index]);
+        child.close(1, "", alreadyExists);
+        await replacementRequired(installer, id);
+        Object.assign(current, change);
+        if ("generation" in change) {
+          expect(() => installer.commit(id, true)).toThrow(TRANSPORT_TARGET_CHANGED);
+        } else {
+          installer.commit(id, true);
+          expect(await terminal(installer, id)).toEqual({ state: "failed", message: TRANSPORT_TARGET_CHANGED });
+        }
+        await until(async () => {
+          try { await stat(dirname(args.at(-1)!)); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error; }
+        });
+        expect(children).toHaveLength(index + 1);
+      }
+      expect(current.installed).toBe(0);
+      expect(current.reserved).toBe(0);
+      Object.assign(current, { serial, ...snapshot });
+      await whenReady(start);
+    } finally { await installer.shutdown(); }
+  });
+
+  test.each(["cancel", "expire", "shutdown"] as const)("удаляет ожидающий подтверждения файл: %s", async action => {
+    const { installer, children, current, upload, start } = harness({ uploadTtlMs: 100 });
+    try {
+      const id = await upload();
+      installer.commit(id);
+      const { args, child } = await until(() => children[0]);
+      if (action === "expire") await Bun.sleep(110);
+      child.close(1, "", alreadyExists);
+      await replacementRequired(installer, id);
+      expect(await readFile(args.at(-1)!)).toEqual(fixture);
+      if (action === "cancel") await installer.cancel(id);
+      else if (action === "shutdown") await installer.shutdown();
+      else await until(() => { try { installer.status(id); } catch { return true; } });
+      expect(() => installer.commit(id, true)).toThrow();
+      expect(() => installer.status(id)).toThrow();
+      if (action !== "shutdown") await whenReady(start);
+      await expect(stat(dirname(args.at(-1)!))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(current.installed).toBe(0);
+      expect(children).toHaveLength(1);
     } finally { await installer.shutdown(); }
   });
 
@@ -260,12 +403,39 @@ describe("Установка APK", () => {
     } finally { await installer.shutdown(); }
   });
 
+  test("не предлагает замену при неточном коде, постороннем сообщении, отсутствии кода выхода или успехе", async () => {
+    const { installer, children, current, start, chunk } = harness();
+    try {
+      const results = [
+        [1, "", "Failure [INSTALL_FAILED_ALREADY_EXISTS_EXTRA]"],
+        [1, "", `adb: failed to install app.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: ${alreadyExists}]`],
+        [1, "", "adb: failed to install app.apk: INSTALL_FAILED_ALREADY_EXISTS"],
+        [1, "", `Unrelated: ${alreadyExists}`],
+        [1, "Success\n", alreadyExists],
+        [null, "", alreadyExists],
+        [0, "", alreadyExists],
+        [0, "Success\n", alreadyExists],
+      ] as const;
+      for (const [index, [code, stdout, stderr]] of results.entries()) {
+        const { id } = await whenReady(start);
+        await chunk(id, 0);
+        installer.commit(id);
+        const { child } = await until(() => children[index]);
+        child.close(code, stdout, stderr);
+        expect((await terminal(installer, id)).state).toBe(code === 0 && stdout ? "installed" : "failed");
+        expect(() => installer.commit(id, true)).toThrow();
+      }
+      expect(current.installed).toBe(1);
+    } finally { await installer.shutdown(); }
+  });
+
   test("по тайм-ауту останавливает процесс без повторной установки и удаляет файл", async () => {
     const { installer, children, current, upload } = harness({ installTimeoutMs: 30 });
     try {
       const id = await upload();
       installer.commit(id);
       const { child, args } = await until(() => children[0]);
+      child.stderr.write(`${alreadyExists}\n`);
       expect(await terminal(installer, id)).toEqual({ state: "outcome-unknown" });
       expect(child.kills).toEqual(["SIGKILL"]);
       expect(children).toHaveLength(1);
@@ -281,6 +451,7 @@ describe("Установка APK", () => {
       const id = await upload();
       installer.commit(id);
       const { child, args } = await until(() => children[0]);
+      child.stdout.write(`${alreadyExists}\n`);
       child.stderr.write(Buffer.alloc(64 * 1024 + 1));
       expect(await terminal(installer, id)).toEqual({ state: "outcome-unknown" });
       expect(child.kills).toEqual(["SIGKILL"]);

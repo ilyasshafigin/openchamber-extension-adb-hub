@@ -83,6 +83,7 @@ export async function installApk(
   target: { serial: string; snapshot: TransportSnapshot },
   isCurrent: () => boolean,
   onProgress: (progress: Progress) => void,
+  confirmReplacement?: () => Promise<boolean>,
 ): Promise<'installed' | 'abandoned'> {
   if (!isCurrent()) return 'abandoned';
   const snapshot = readTransportSnapshot(target.snapshot);
@@ -106,21 +107,25 @@ export async function installApk(
       offset += bytes.length;
       onProgress({ phase: 'uploading', sent: offset, total: file.size });
     }
-    if (!isCurrent()) return 'abandoned';
-    onProgress({ phase: 'installing' });
-    if (!isCurrent()) return 'abandoned';
-    committed = true;
-    try {
-      await request(host, 'POST', '/apk/commit', { id });
-    } catch (error) {
-      if (error instanceof RequestRejected) {
-        committed = false;
-        throw new CommitRejected(error.message);
+    const commit = async (replace: boolean): Promise<boolean> => {
+      if (!isCurrent()) return false;
+      onProgress({ phase: 'installing' });
+      if (!isCurrent()) return false;
+      committed = true;
+      try {
+        await request(host, 'POST', '/apk/commit', { id, ...(replace ? { replace: true } : {}) });
+      } catch (error) {
+        if (error instanceof RequestRejected) {
+          committed = false;
+          throw new CommitRejected(error.message);
+        }
+        // The commit may have reached the service; reconcile only by status.
       }
-      // The commit may have reached the service; reconcile only by status.
-    }
-    if (!isCurrent()) return 'abandoned';
-    const deadline = Date.now() + 130_000;
+      return true;
+    };
+    if (!await commit(false)) return 'abandoned';
+    let deadline = Date.now() + 130_000;
+    let replacementRequested = false;
     while (isCurrent() && Date.now() < deadline) {
       let status: Record<string, unknown>;
       try { status = await request(host, 'GET', '/apk/status', { id }); } catch { throw new Error('Installation status unavailable.'); }
@@ -128,6 +133,14 @@ export async function installApk(
       if (status.state === 'installed') return 'installed';
       if (status.state === 'failed') throw new InstallFailed(transportMessage(status.message));
       if (status.state === 'outcome-unknown') throw new Error('Installation outcome unknown.');
+      if (status.state === 'replacement-required') {
+        if (replacementRequested) throw new Error('Could not confirm APK replacement.');
+        committed = false;
+        if (!await confirmReplacement?.() || !await commit(true)) return 'abandoned';
+        replacementRequested = true;
+        deadline = Date.now() + 130_000;
+        continue;
+      }
       if (status.state !== 'installing' && status.state !== 'uploading') throw new Error('Invalid installation status.');
       await new Promise(resolve => setTimeout(resolve, 1000));
     }

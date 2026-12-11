@@ -126,8 +126,9 @@ p { margin: 0; }
 .device-tool-section { margin-top: 16px; padding: 14px; border: 1px solid var(--oc-border); border-radius: 10px; }
 .device-tool-hint, .apk-file-detail { margin: 7px 0; color: var(--oc-muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 .device-tool-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
+.screenshot-actions { column-gap: 14px; }
+.screenshot-preview-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .screenshot-preview { display: block; max-width: 100%; max-height: 70vh; width: auto; height: auto; margin-top: 12px; object-fit: contain; border-radius: 6px; }
-.screenshot-copy { margin-top: 10px; }
 .apk-file-label { display: block; margin-top: 10px; font-size: 12px; }
 .apk-file { display: block; max-width: 100%; margin-top: 5px; color: var(--oc-fg); font: inherit; }
 .apk-progress { display: block; width: 100%; max-width: 320px; margin-top: 10px; accent-color: var(--oc-primary); }

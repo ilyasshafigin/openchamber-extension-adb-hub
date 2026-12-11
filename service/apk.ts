@@ -8,6 +8,7 @@ import type { Controller } from "./controller";
 import { SafeError, type Executor } from "./executor";
 
 type TerminalStatus = Extract<ApkJobStatus, { state: "failed" }> | { state: "installed" | "outcome-unknown" };
+type InstallResult = TerminalStatus | { state: "replacement-required" };
 type Job = {
   id: string;
   serial: string;
@@ -15,7 +16,7 @@ type Job = {
   size: number;
   offset: number;
   signature: Buffer;
-  phase: "preparing" | "uploading" | "installing" | "disposing";
+  phase: "preparing" | "uploading" | "installing" | "replacement-required" | "disposing";
   directory?: string;
   path?: string;
   handle?: FileHandle;
@@ -29,6 +30,16 @@ type Job = {
 const zipSignature = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 const maxInstallOutputBytes = 64 * 1024;
 const cleanupRetryDelaysMs = [50, 200] as const;
+
+function isAlreadyInstalled(line: string): boolean {
+  const prefix = "adb: failed to install ";
+  if (line.startsWith(prefix)) {
+    const end = line.indexOf(": ", prefix.length);
+    if (end === -1) return false;
+    line = line.slice(end + 2);
+  }
+  return /^Failure \[INSTALL_FAILED_ALREADY_EXISTS(?:: [^\r\n]*)?\]$/.test(line);
+}
 
 function object(input: unknown): Record<string, unknown> {
   if (input === null || typeof input !== "object" || Array.isArray(input)) throw new SafeError("Invalid APK request.");
@@ -100,13 +111,18 @@ export class ApkInstaller {
     job.handle = await open(job.path, "wx", 0o600);
     if (this.closed) throw new SafeError("The APK installer is unavailable.");
     job.phase = "uploading";
+    this.armExpiry(job);
+  }
+
+  private armExpiry(job: Job): void {
+    clearTimeout(job.timer);
     job.timer = setTimeout(() => { void this.dispose(job).catch(() => {}); }, this.options.uploadTtlMs ?? 10 * 60_000);
     job.timer.unref();
   }
 
   async chunk(input: unknown): Promise<{ offset: number }> {
     const { id, offset, base64 } = object(input);
-    const job = this.getUpload(id);
+    const job = this.getStagedJob(id, "uploading");
     if (job.pending) throw new SafeError("An APK chunk is already being written.");
     if (offset !== job.offset) throw new SafeError("Invalid APK chunk offset.");
     const data = decodeChunk(base64);
@@ -137,8 +153,9 @@ export class ApkInstaller {
     job.offset += written;
   }
 
-  commit(id: unknown): { state: "installing" } {
-    const job = this.getUpload(id);
+  commit(id: unknown, replace?: unknown): { state: "installing" } {
+    if (replace !== undefined && replace !== true) throw new SafeError("Invalid APK replacement confirmation.");
+    const job = this.getStagedJob(id, replace ? "replacement-required" : "uploading");
     try { this.options.transport.assertTransportGeneration(job.snapshot.generation); }
     catch (error) {
       void this.dispose(job).catch(() => {});
@@ -150,10 +167,16 @@ export class ApkInstaller {
     const release = this.options.transport.reserveProtectedOperation(job.snapshot);
     job.phase = "installing";
     clearTimeout(job.timer);
-    const install = this.install(job).finally(release);
+    const install = this.install(job, replace === true).finally(release);
     job.pending = install;
     void install.then(status => {
-      if (!this.closed) this.remember(job.id, status);
+      job.pending = undefined;
+      if (status.state === "replacement-required" && !this.closed) {
+        job.phase = "replacement-required";
+        this.armExpiry(job);
+        return;
+      }
+      if (!this.closed && status.state !== "replacement-required") this.remember(job.id, status);
       return this.dispose(job);
     }).catch(() => {});
     return { state: "installing" };
@@ -162,14 +185,14 @@ export class ApkInstaller {
   status(id: unknown): ApkJobStatus {
     if (typeof id === "string" && this.active?.id === id) {
       const { phase } = this.active;
-      if (phase === "uploading" || phase === "installing") return { state: phase };
+      if (phase === "uploading" || phase === "installing" || phase === "replacement-required") return { state: phase };
     }
     if (this.terminal && this.terminal.id === id) return { ...this.terminal.status };
     throw new SafeError("The APK job is no longer available.");
   }
 
   async cancel(id: unknown): Promise<void> {
-    await this.dispose(this.getUpload(id));
+    await this.dispose(this.getStagedJob(id, "uploading", "replacement-required"));
   }
 
   async shutdown(): Promise<void> {
@@ -183,9 +206,9 @@ export class ApkInstaller {
     await this.dispose(job);
   }
 
-  private getUpload(id: unknown): Job {
+  private getStagedJob(id: unknown, ...phases: Job["phase"][]): Job {
     const job = this.active;
-    if (typeof id !== "string" || !job || job.id !== id || job.phase !== "uploading") {
+    if (typeof id !== "string" || !job || job.id !== id || !phases.includes(job.phase)) {
       throw new SafeError("The APK upload is no longer available.");
     }
     return job;
@@ -240,10 +263,11 @@ export class ApkInstaller {
     if (status.state === "installed") void Promise.resolve().then(this.options.onInstalled).catch(() => {});
   }
 
-  private async install(job: Job): Promise<TerminalStatus> {
+  private async install(job: Job, replace: boolean): Promise<InstallResult> {
     if (!job.path) return { state: "failed", message: "The APK upload is no longer available." };
     let file: string;
-    try { ({ file } = await this.options.transport.transportTarget(job.serial, job.snapshot, true)); }
+    let simulator: boolean;
+    try { ({ file, simulator } = await this.options.transport.transportTarget(job.serial, job.snapshot, true)); }
     catch (error) {
       const message = error instanceof SafeError && [TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED, ANDROID_USER_CHANGED].includes(error.message)
         ? error.message : "Could not verify the selected device and Android user for installation.";
@@ -252,12 +276,13 @@ export class ApkInstaller {
     if (this.closed) return { state: "failed", message: "The APK installer is unavailable." };
 
     let child: ChildProcessWithoutNullStreams;
+    const allowReplacement = replace || simulator;
     try {
-      child = this.options.executor(file, ["-t", job.snapshot.transportId, "install", "--no-incremental", "-R", "--user", String(job.snapshot.userId), job.path]);
+      child = this.options.executor(file, ["-t", job.snapshot.transportId, "install", "--no-incremental", allowReplacement ? "-r" : "-R", "--user", String(job.snapshot.userId), job.path]);
     } catch { return { state: "failed", message: "Could not start adb." }; }
 
     return new Promise(resolve => {
-      let stdout = "", bytes = 0, stopped: string | undefined, outcomeUnknown = false;
+      let stdout = "", stderr = "", bytes = 0, stopped: string | undefined, outcomeUnknown = false;
       const stop = (message: string, unknown = false) => {
         if (stopped) return;
         stopped = message;
@@ -271,14 +296,18 @@ export class ApkInstaller {
         if (bytes > maxInstallOutputBytes) stop("The adb install response exceeds the size limit.", true);
       };
       child.stdout.on("data", (chunk: Buffer) => { count(chunk); if (!stopped) stdout += chunk.toString(); });
-      child.stderr.on("data", count);
+      child.stderr.on("data", (chunk: Buffer) => { count(chunk); if (!stopped) stderr += chunk.toString(); });
       child.on("error", () => { stopped ??= "Could not start adb."; });
       child.once("close", code => {
         clearTimeout(timer);
         job.stopInstall = undefined;
+        const output = stdout.split(/\r?\n/);
+        const success = output.includes("Success");
         if (outcomeUnknown) resolve({ state: "outcome-unknown" });
-        else if (!stopped && code === 0 && stdout.split(/\r?\n/).includes("Success")) resolve({ state: "installed" });
-        else resolve({ state: "failed", message: stopped ?? "adb could not install the APK without replacing an existing app." });
+        else if (!stopped && code === 0 && success) resolve({ state: "installed" });
+        else if (!stopped && !allowReplacement && code !== null && code !== 0 && !success &&
+            (output.some(isAlreadyInstalled) || stderr.split(/\r?\n/).some(isAlreadyInstalled))) resolve({ state: "replacement-required" });
+        else resolve({ state: "failed", message: stopped ?? (allowReplacement ? "adb could not install the APK." : "adb could not install the APK without replacing an existing app.") });
       });
     });
   }

@@ -33,6 +33,36 @@ export class CaptureCommands {
 
   async stopAll() { await Promise.all([...this.owned.keys()].map(child => this.terminate(child))); }
 
+  async simulatorPid(file: string, transportId: string): Promise<number> {
+    const message = "Could not discover the simulator process. Use Android Simulator v0.42.0 or newer, then Stop and Start capture.";
+    const child = this.spawn(file, ["-t", transportId, "jdwp"]);
+    return new Promise((resolve, reject) => {
+      let buffer = "", finished = false;
+      const finish = (pid?: number) => {
+        if (finished) return;
+        finished = true; clearTimeout(timer);
+        void Promise.resolve(this.terminate(child)).then(() => pid ? resolve(pid) : reject(new SafeError(message)));
+      };
+      const timer = setTimeout(() => finish(), 3000);
+      child.stdout.setEncoding("utf8");
+      child.stderr.resume();
+      child.stdout.on("data", (chunk: string) => {
+        if (finished) return;
+        buffer += chunk;
+        if (buffer.length > 4096) { finish(); return; }
+        let newline: number;
+        while ((newline = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, newline).replace(/\r$/, "");
+          buffer = buffer.slice(newline + 1);
+          const pid = Number(line);
+          if (/^[1-9]\d{0,9}$/.test(line) && Number.isSafeInteger(pid) && pid <= 2147483647) { finish(pid); return; }
+        }
+      });
+      child.once("error", () => finish());
+      child.once("close", () => finish());
+    });
+  }
+
   async run(file: string, args: string[], timeoutMs = 8000): Promise<string> {
     const child = this.spawn(file, args);
     return new Promise((resolve, reject) => {

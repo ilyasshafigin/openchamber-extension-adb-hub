@@ -94,6 +94,57 @@ describe('Установка APK', () => {
     expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/cancel']);
   });
 
+  test('подтверждение повторно использует загруженный APK и тот же job', async () => {
+    const commits: unknown[] = [];
+    const fake = fakeHost(request => {
+      if (request.path === '/apk/start') return { id: 'job' };
+      if (request.path === '/apk/chunk') return { offset: 1 };
+      if (request.path === '/apk/commit') { commits.push(JSON.parse(request.body!)); return { state: 'installing' }; }
+      return { state: commits.length === 1 ? 'replacement-required' : 'installed' };
+    });
+    const result = await installApk(fake.host, new Blob(['x']), target, current, () => {}, async () => {
+      expect(commits).toEqual([{ id: 'job' }]);
+      return true;
+    });
+    expect(result).toBe('installed');
+    expect(commits).toEqual([{ id: 'job' }, { id: 'job', replace: true }]);
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit', '/apk/status', '/apk/commit', '/apk/status']);
+  });
+
+  test('отказ или смена области при подтверждении отменяет staged APK без замены', async () => {
+    for (const accepted of [false, true]) {
+      let active = true;
+      const fake = fakeHost(request => {
+        if (request.path === '/apk/start') return { id: 'job' };
+        if (request.path === '/apk/chunk') return { offset: 1 };
+        if (request.path === '/apk/status') return { state: 'replacement-required' };
+        return { ok: true };
+      });
+      expect(await installApk(fake.host, new Blob(['x']), target, () => active, () => {}, async () => {
+        if (accepted) active = false;
+        return accepted;
+      })).toBe('abandoned');
+      expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit', '/apk/status', '/apk/cancel']);
+    }
+  });
+
+  test('не повторяет замену и не спрашивает снова после потери ответа commit', async () => {
+    let confirmations = 0;
+    const fake = fakeHost(request => {
+      if (request.path === '/apk/start') return { id: 'job' };
+      if (request.path === '/apk/chunk') return { offset: 1 };
+      if (request.path === '/apk/commit' && JSON.parse(request.body!).replace) throw new Error('connection lost');
+      if (request.path === '/apk/status') return { state: 'replacement-required' };
+      return { ok: true };
+    });
+    await expect(installApk(fake.host, new Blob(['x']), target, current, () => {}, async () => {
+      confirmations++;
+      return true;
+    })).rejects.toThrow('Installation could not be confirmed.');
+    expect(confirmations).toBe(1);
+    expect(fake.calls.map(call => call.path)).toEqual(['/apk/start', '/apk/chunk', '/apk/commit', '/apk/status', '/apk/commit', '/apk/status']);
+  });
+
   test('отклоняет размер и неверное подтверждение смещения, отменяет загрузку', async () => {
     const fake = fakeHost(request => request.path === '/apk/start' ? { id: 'job' } : request.path === '/apk/chunk' ? { offset: 0 } : { ok: true });
     await expect(installApk(fake.host, new Blob(), target, current, () => {})).rejects.toThrow('Invalid APK');

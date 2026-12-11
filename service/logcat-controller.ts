@@ -8,10 +8,11 @@ import { parseProcesses, ThreadtimeParser } from "./parser";
 
 export class CaptureConflict extends SafeError {}
 
-interface Source extends Target { file: string }
+interface Source extends Target { file: string; transportId?: string }
 interface Options {
   executor: Executor;
-  captureExecutable: (target: Target) => Promise<string>;
+  captureSource: (target: Target) => Promise<{ file: string; transportId?: string }>;
+  verifySimulatorCapture: (target: Target, file: string, transportId: string) => Promise<void>;
   emit: (topic: string, batch: Batch) => Promise<unknown>;
   pollMs?: number;
 }
@@ -148,7 +149,7 @@ export class LogcatController {
     const selected = { serial: serial(target.serial), packageName: packageName(target.packageName) };
     this.validating = true;
     let source: Source;
-    try { source = { ...selected, file: await this.options.captureExecutable(selected) }; }
+    try { source = { ...selected, ...await this.options.captureSource(selected) }; }
     finally { this.validating = false; }
     if (this.closed) throw new SafeError("The service has stopped.");
     const epoch = ++this.epoch;
@@ -159,9 +160,16 @@ export class LogcatController {
     });
     this.changed();
     try {
-      await this.poll(source, epoch);
+      if (source.transportId) {
+        const pid = await this.commands.simulatorPid(source.file, source.transportId);
+        if (epoch !== this.epoch) return this.snapshot();
+        await this.options.verifySimulatorCapture(source, source.file, source.transportId);
+        if (epoch !== this.epoch) return this.snapshot();
+        this.processes = new Map([[pid, source.packageName]]);
+        this.state.pids = [pid]; this.state.message = "Capture started. Stop and Start capture after the simulator app restarts.";
+      } else await this.poll(source, epoch);
       if (epoch !== this.epoch) return this.snapshot();
-      const child = this.commands.spawn(source.file, ["-s", source.serial, "logcat", "-v", "threadtime", "-T", "1"]);
+      const child = this.commands.spawn(source.file, [source.transportId ? "-t" : "-s", source.transportId ?? source.serial, "logcat", "-v", "threadtime", "-T", "1"]);
       const parser = new ThreadtimeParser(pid => this.processes.has(pid), entry => this.append(entry, epoch), pid => this.processes.get(pid));
       this.parser = parser;
       child.stdout.on("data", (chunk: Buffer) => { if (epoch === this.epoch) parser.write(chunk); });
@@ -175,7 +183,7 @@ export class LogcatController {
       this.state.status = "running"; this.changed();
       const flush = () => { if (epoch !== this.epoch) return; parser.flush(); this.flushTimer = setTimeout(flush, 200); };
       this.flushTimer = setTimeout(flush, 200);
-      this.schedulePoll(source, epoch);
+      if (!source.transportId) this.schedulePoll(source, epoch);
     } catch (error) { await this.fail(epoch, this.processFailure(error)); }
     return this.snapshot();
   }

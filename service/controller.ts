@@ -63,11 +63,12 @@ export class Controller {
       if (!match) return [];
       try { serial(match[1]); } catch { return []; }
       const model = match[3]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
-      const device: Device = { serial: match[1]!, label: model || match[1]!, state: match[2]! };
       const fields = match[3]?.split(/\s+/) ?? [];
+      const simulator = fields.includes("device:simulator") && fields.some(field => /^product:simulator_.+/.test(field));
+      const device: Device = { serial: match[1]!, label: simulator ? `Android Simulator (${match[1]})` : model || match[1]!, state: match[2]! };
       // ADB appends the ID as the final field of the long listing.
       const transportId = fields.at(-1)?.match(/^transport_id:(.*)$/)?.[1];
-      return [{ device, transportId, reportsTransport: fields.some(field => field.startsWith("transport_id:")) }];
+      return [{ device, simulator, transportId, reportsTransport: fields.some(field => field.startsWith("transport_id:")) }];
     });
   }
   async devices(): Promise<Device[]> {
@@ -158,6 +159,35 @@ export class Controller {
     await this.requireInstalled(target.serial, target.packageName, file);
     return file;
   }
+  async captureSource(target: Target): Promise<{ file: string; transportId?: string }> {
+    const { file, output } = await this.commands.runSelected(["devices", "-l"]);
+    const rows = this.parseDevices(output);
+    const matches = rows.filter(row => row.device.serial === target.serial);
+    const row = matches[0];
+    if (!row || row.device.state !== "device") throw new SafeError("Device is not ready.");
+    if (!row.simulator) {
+      await this.requireInstalled(target.serial, target.packageName, file);
+      return { file };
+    }
+    const id = row.transportId;
+    if (matches.length !== 1 || !isTransportId(id) || rows.some(other => other !== row && other.transportId === id)) {
+      throw new SafeError(TRANSPORT_TARGET_CHANGED);
+    }
+    await this.requireCapturePackage(file, id, target.packageName);
+    return { file, transportId: id };
+  }
+  async verifySimulatorCapture(target: Target, file: string, transportId: string) {
+    const rows = this.parseDevices(await this.commands.run(["devices", "-l"], file));
+    const matches = rows.filter(row => row.device.serial === target.serial);
+    const row = matches[0];
+    if (matches.length !== 1 || !row?.simulator || row.device.state !== "device" || row.transportId !== transportId ||
+        rows.some(other => other !== row && other.transportId === transportId)) throw new SafeError(TRANSPORT_TARGET_CHANGED);
+    await this.requireCapturePackage(file, transportId, target.packageName);
+  }
+  private async requireCapturePackage(file: string, transportId: string, pkg: string) {
+    const output = await this.commands.run(["-t", transportId, "shell", "pm", "list", "packages", "-3"], file);
+    if (!output.split(/\r?\n/).includes(`package:${pkg}`)) throw new SafeError("Package is not installed on the selected device.");
+  }
   private async requireInstalled(deviceSerial: string, pkg: string, file?: string) {
     if (!(await this.installed(deviceSerial, file)).includes(pkg)) throw new SafeError("Package is not installed on the selected device.");
   }
@@ -196,7 +226,7 @@ export class Controller {
         rows.some(other => other !== row && other.transportId === transportId)) throw new SafeError(TRANSPORT_TARGET_CHANGED);
     const userId = await this.currentUser(["-t", transportId], file, expected?.userId, waitForClose);
     this.assertTransportGeneration(generation);
-    return { file, snapshot: { userId, transportId, generation } };
+    return { file, snapshot: { userId, transportId, generation }, simulator: row.simulator };
   }
   private async protectedActionTarget(deviceSerial: string, pkg: string, expected?: TransportSnapshot) {
     const { file, snapshot } = await this.transportTarget(deviceSerial, expected, !!expected);

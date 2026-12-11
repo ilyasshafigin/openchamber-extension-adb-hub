@@ -34,7 +34,9 @@ export function createAdbHubServer(options: {
     transport: controller,
     onInstalled: packagesChanged,
   });
-  const logcat = new LogcatController({ executor: options.executor, emit: options.emit, pollMs: options.logcatPollMs, captureExecutable: target => controller.captureExecutable(target) });
+  const logcat = new LogcatController({ executor: options.executor, emit: options.emit, pollMs: options.logcatPollMs,
+    captureSource: target => controller.captureSource(target),
+    verifySimulatorCapture: (target, file, transportId) => controller.verifySimulatorCapture(target, file, transportId) });
   const server = createServer(async (req, res) => {
     const reply = (status: number, data: unknown) => {
       if (!res.destroyed) { res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }); res.end(JSON.stringify(data)); }
@@ -108,7 +110,7 @@ export function createAdbHubServer(options: {
       if (url.pathname === "/logcat/clear") { reply(200, logcat.clear(captureIdentity(body))); return; }
       if (url.pathname === "/apk/start") { reply(200, await installer.start(body)); return; }
       if (url.pathname === "/apk/chunk") { reply(200, await installer.chunk(body)); return; }
-      if (url.pathname === "/apk/commit") { reply(200, installer.commit(body.id)); return; }
+      if (url.pathname === "/apk/commit") { reply(200, installer.commit(body.id, body.replace)); return; }
       if (url.pathname === "/apk/cancel") { await installer.cancel(body.id); reply(200, { ok: true }); return; }
       if (url.pathname === "/screenshot") {
         const { file, serial } = await controller.readyDevice(body.serial);

@@ -79,4 +79,4 @@ export const APK_MAX_BYTES = 128 * 1024 * 1024;
 export const APK_CHUNK_BYTES = 45_000;
 export const SCREENSHOT_MAX_BYTES = 5 * 1024 * 1024;
 
-export type ApkJobStatus = { state: 'uploading' | 'installing' | 'installed' | 'outcome-unknown' } | { state: 'failed'; message: string };
+export type ApkJobStatus = { state: 'uploading' | 'installing' | 'replacement-required' | 'installed' | 'outcome-unknown' } | { state: 'failed'; message: string };

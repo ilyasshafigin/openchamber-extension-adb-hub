@@ -398,6 +398,16 @@ import { join as join2 } from "node:path";
 var zipSignature = Buffer.from([80, 75, 3, 4]);
 var maxInstallOutputBytes = 64 * 1024;
 var cleanupRetryDelaysMs = [50, 200];
+function isAlreadyInstalled(line) {
+  const prefix = "adb: failed to install ";
+  if (line.startsWith(prefix)) {
+    const end = line.indexOf(": ", prefix.length);
+    if (end === -1)
+      return false;
+    line = line.slice(end + 2);
+  }
+  return /^Failure \[INSTALL_FAILED_ALREADY_EXISTS(?:: [^\r\n]*)?\]$/.test(line);
+}
 function object(input) {
   if (input === null || typeof input !== "object" || Array.isArray(input))
     throw new SafeError("Invalid APK request.");
@@ -466,6 +476,10 @@ class ApkInstaller {
     if (this.closed)
       throw new SafeError("The APK installer is unavailable.");
     job.phase = "uploading";
+    this.armExpiry(job);
+  }
+  armExpiry(job) {
+    clearTimeout(job.timer);
     job.timer = setTimeout(() => {
       this.dispose(job).catch(() => {});
     }, this.options.uploadTtlMs ?? 10 * 60000);
@@ -473,7 +487,7 @@ class ApkInstaller {
   }
   async chunk(input) {
     const { id, offset, base64 } = object(input);
-    const job = this.getUpload(id);
+    const job = this.getStagedJob(id, "uploading");
     if (job.pending)
       throw new SafeError("An APK chunk is already being written.");
     if (offset !== job.offset)
@@ -508,8 +522,10 @@ class ApkInstaller {
       data.copy(job.signature, job.offset);
     job.offset += written;
   }
-  commit(id) {
-    const job = this.getUpload(id);
+  commit(id, replace) {
+    if (replace !== undefined && replace !== true)
+      throw new SafeError("Invalid APK replacement confirmation.");
+    const job = this.getStagedJob(id, replace ? "replacement-required" : "uploading");
     try {
       this.options.transport.assertTransportGeneration(job.snapshot.generation);
     } catch (error) {
@@ -523,10 +539,16 @@ class ApkInstaller {
     const release = this.options.transport.reserveProtectedOperation(job.snapshot);
     job.phase = "installing";
     clearTimeout(job.timer);
-    const install = this.install(job).finally(release);
+    const install = this.install(job, replace === true).finally(release);
     job.pending = install;
     install.then((status) => {
-      if (!this.closed)
+      job.pending = undefined;
+      if (status.state === "replacement-required" && !this.closed) {
+        job.phase = "replacement-required";
+        this.armExpiry(job);
+        return;
+      }
+      if (!this.closed && status.state !== "replacement-required")
         this.remember(job.id, status);
       return this.dispose(job);
     }).catch(() => {});
@@ -535,7 +557,7 @@ class ApkInstaller {
   status(id) {
     if (typeof id === "string" && this.active?.id === id) {
       const { phase } = this.active;
-      if (phase === "uploading" || phase === "installing")
+      if (phase === "uploading" || phase === "installing" || phase === "replacement-required")
         return { state: phase };
     }
     if (this.terminal && this.terminal.id === id)
@@ -543,7 +565,7 @@ class ApkInstaller {
     throw new SafeError("The APK job is no longer available.");
   }
   async cancel(id) {
-    await this.dispose(this.getUpload(id));
+    await this.dispose(this.getStagedJob(id, "uploading", "replacement-required"));
   }
   async shutdown() {
     this.closed = true;
@@ -556,9 +578,9 @@ class ApkInstaller {
     job.cleanupRetry?.ref();
     await this.dispose(job);
   }
-  getUpload(id) {
+  getStagedJob(id, ...phases) {
     const job = this.active;
-    if (typeof id !== "string" || !job || job.id !== id || job.phase !== "uploading") {
+    if (typeof id !== "string" || !job || job.id !== id || !phases.includes(job.phase)) {
       throw new SafeError("The APK upload is no longer available.");
     }
     return job;
@@ -619,12 +641,13 @@ class ApkInstaller {
     if (status.state === "installed")
       Promise.resolve().then(this.options.onInstalled).catch(() => {});
   }
-  async install(job) {
+  async install(job, replace) {
     if (!job.path)
       return { state: "failed", message: "The APK upload is no longer available." };
     let file;
+    let simulator;
     try {
-      ({ file } = await this.options.transport.transportTarget(job.serial, job.snapshot, true));
+      ({ file, simulator } = await this.options.transport.transportTarget(job.serial, job.snapshot, true));
     } catch (error) {
       const message = error instanceof SafeError && [TRANSPORT_TARGET_CHANGED, TRANSPORT_UPDATE_REQUIRED, ANDROID_USER_CHANGED].includes(error.message) ? error.message : "Could not verify the selected device and Android user for installation.";
       return { state: "failed", message };
@@ -632,13 +655,14 @@ class ApkInstaller {
     if (this.closed)
       return { state: "failed", message: "The APK installer is unavailable." };
     let child;
+    const allowReplacement = replace || simulator;
     try {
-      child = this.options.executor(file, ["-t", job.snapshot.transportId, "install", "--no-incremental", "-R", "--user", String(job.snapshot.userId), job.path]);
+      child = this.options.executor(file, ["-t", job.snapshot.transportId, "install", "--no-incremental", allowReplacement ? "-r" : "-R", "--user", String(job.snapshot.userId), job.path]);
     } catch {
       return { state: "failed", message: "Could not start adb." };
     }
     return new Promise((resolve) => {
-      let stdout = "", bytes = 0, stopped, outcomeUnknown = false;
+      let stdout = "", stderr = "", bytes = 0, stopped, outcomeUnknown = false;
       const stop = (message, unknown = false) => {
         if (stopped)
           return;
@@ -658,19 +682,27 @@ class ApkInstaller {
         if (!stopped)
           stdout += chunk.toString();
       });
-      child.stderr.on("data", count);
+      child.stderr.on("data", (chunk) => {
+        count(chunk);
+        if (!stopped)
+          stderr += chunk.toString();
+      });
       child.on("error", () => {
         stopped ??= "Could not start adb.";
       });
       child.once("close", (code) => {
         clearTimeout(timer);
         job.stopInstall = undefined;
+        const output = stdout.split(/\r?\n/);
+        const success = output.includes("Success");
         if (outcomeUnknown)
           resolve({ state: "outcome-unknown" });
-        else if (!stopped && code === 0 && stdout.split(/\r?\n/).includes("Success"))
+        else if (!stopped && code === 0 && success)
           resolve({ state: "installed" });
+        else if (!stopped && !allowReplacement && code !== null && code !== 0 && !success && (output.some(isAlreadyInstalled) || stderr.split(/\r?\n/).some(isAlreadyInstalled)))
+          resolve({ state: "replacement-required" });
         else
-          resolve({ state: "failed", message: stopped ?? "adb could not install the APK without replacing an existing app." });
+          resolve({ state: "failed", message: stopped ?? (allowReplacement ? "adb could not install the APK." : "adb could not install the APK without replacing an existing app.") });
       });
     });
   }
@@ -996,10 +1028,11 @@ class Controller {
         return [];
       }
       const model = match[3]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
-      const device = { serial: match[1], label: model || match[1], state: match[2] };
       const fields = match[3]?.split(/\s+/) ?? [];
+      const simulator = fields.includes("device:simulator") && fields.some((field) => /^product:simulator_.+/.test(field));
+      const device = { serial: match[1], label: simulator ? `Android Simulator (${match[1]})` : model || match[1], state: match[2] };
       const transportId = fields.at(-1)?.match(/^transport_id:(.*)$/)?.[1];
-      return [{ device, transportId, reportsTransport: fields.some((field) => field.startsWith("transport_id:")) }];
+      return [{ device, simulator, transportId, reportsTransport: fields.some((field) => field.startsWith("transport_id:")) }];
     });
   }
   async devices() {
@@ -1115,6 +1148,37 @@ class Controller {
     await this.requireInstalled(target.serial, target.packageName, file);
     return file;
   }
+  async captureSource(target) {
+    const { file, output } = await this.commands.runSelected(["devices", "-l"]);
+    const rows = this.parseDevices(output);
+    const matches = rows.filter((row2) => row2.device.serial === target.serial);
+    const row = matches[0];
+    if (!row || row.device.state !== "device")
+      throw new SafeError("Device is not ready.");
+    if (!row.simulator) {
+      await this.requireInstalled(target.serial, target.packageName, file);
+      return { file };
+    }
+    const id = row.transportId;
+    if (matches.length !== 1 || !isTransportId(id) || rows.some((other) => other !== row && other.transportId === id)) {
+      throw new SafeError(TRANSPORT_TARGET_CHANGED);
+    }
+    await this.requireCapturePackage(file, id, target.packageName);
+    return { file, transportId: id };
+  }
+  async verifySimulatorCapture(target, file, transportId) {
+    const rows = this.parseDevices(await this.commands.run(["devices", "-l"], file));
+    const matches = rows.filter((row2) => row2.device.serial === target.serial);
+    const row = matches[0];
+    if (matches.length !== 1 || !row?.simulator || row.device.state !== "device" || row.transportId !== transportId || rows.some((other) => other !== row && other.transportId === transportId))
+      throw new SafeError(TRANSPORT_TARGET_CHANGED);
+    await this.requireCapturePackage(file, transportId, target.packageName);
+  }
+  async requireCapturePackage(file, transportId, pkg) {
+    const output = await this.commands.run(["-t", transportId, "shell", "pm", "list", "packages", "-3"], file);
+    if (!output.split(/\r?\n/).includes(`package:${pkg}`))
+      throw new SafeError("Package is not installed on the selected device.");
+  }
   async requireInstalled(deviceSerial, pkg, file) {
     if (!(await this.installed(deviceSerial, file)).includes(pkg))
       throw new SafeError("Package is not installed on the selected device.");
@@ -1158,7 +1222,7 @@ class Controller {
       throw new SafeError(TRANSPORT_TARGET_CHANGED);
     const userId = await this.currentUser(["-t", transportId], file, expected?.userId, waitForClose);
     this.assertTransportGeneration(generation);
-    return { file, snapshot: { userId, transportId, generation } };
+    return { file, snapshot: { userId, transportId, generation }, simulator: row.simulator };
   }
   async protectedActionTarget(deviceSerial, pkg, expected) {
     const { file, snapshot } = await this.transportTarget(deviceSerial, expected, !!expected);
@@ -1368,6 +1432,45 @@ class CaptureCommands {
   }
   async stopAll() {
     await Promise.all([...this.owned.keys()].map((child) => this.terminate(child)));
+  }
+  async simulatorPid(file, transportId) {
+    const message = "Could not discover the simulator process. Use Android Simulator v0.42.0 or newer, then Stop and Start capture.";
+    const child = this.spawn(file, ["-t", transportId, "jdwp"]);
+    return new Promise((resolve, reject) => {
+      let buffer = "", finished = false;
+      const finish = (pid) => {
+        if (finished)
+          return;
+        finished = true;
+        clearTimeout(timer);
+        Promise.resolve(this.terminate(child)).then(() => pid ? resolve(pid) : reject(new SafeError(message)));
+      };
+      const timer = setTimeout(() => finish(), 3000);
+      child.stdout.setEncoding("utf8");
+      child.stderr.resume();
+      child.stdout.on("data", (chunk) => {
+        if (finished)
+          return;
+        buffer += chunk;
+        if (buffer.length > 4096) {
+          finish();
+          return;
+        }
+        let newline;
+        while ((newline = buffer.indexOf(`
+`)) !== -1) {
+          const line = buffer.slice(0, newline).replace(/\r$/, "");
+          buffer = buffer.slice(newline + 1);
+          const pid = Number(line);
+          if (/^[1-9]\d{0,9}$/.test(line) && Number.isSafeInteger(pid) && pid <= 2147483647) {
+            finish(pid);
+            return;
+          }
+        }
+      });
+      child.once("error", () => finish());
+      child.once("close", () => finish());
+    });
   }
   async run(file, args, timeoutMs = 8000) {
     const child = this.spawn(file, args);
@@ -1723,7 +1826,7 @@ class LogcatController {
     this.validating = true;
     let source;
     try {
-      source = { ...selected, file: await this.options.captureExecutable(selected) };
+      source = { ...selected, ...await this.options.captureSource(selected) };
     } finally {
       this.validating = false;
     }
@@ -1742,10 +1845,21 @@ class LogcatController {
     });
     this.changed();
     try {
-      await this.poll(source, epoch);
+      if (source.transportId) {
+        const pid = await this.commands.simulatorPid(source.file, source.transportId);
+        if (epoch !== this.epoch)
+          return this.snapshot();
+        await this.options.verifySimulatorCapture(source, source.file, source.transportId);
+        if (epoch !== this.epoch)
+          return this.snapshot();
+        this.processes = new Map([[pid, source.packageName]]);
+        this.state.pids = [pid];
+        this.state.message = "Capture started. Stop and Start capture after the simulator app restarts.";
+      } else
+        await this.poll(source, epoch);
       if (epoch !== this.epoch)
         return this.snapshot();
-      const child = this.commands.spawn(source.file, ["-s", source.serial, "logcat", "-v", "threadtime", "-T", "1"]);
+      const child = this.commands.spawn(source.file, [source.transportId ? "-t" : "-s", source.transportId ?? source.serial, "logcat", "-v", "threadtime", "-T", "1"]);
       const parser = new ThreadtimeParser((pid) => this.processes.has(pid), (entry) => this.append(entry, epoch), (pid) => this.processes.get(pid));
       this.parser = parser;
       child.stdout.on("data", (chunk) => {
@@ -1771,7 +1885,8 @@ class LogcatController {
         this.flushTimer = setTimeout(flush, 200);
       };
       this.flushTimer = setTimeout(flush, 200);
-      this.schedulePoll(source, epoch);
+      if (!source.transportId)
+        this.schedulePoll(source, epoch);
     } catch (error) {
       await this.fail(epoch, this.processFailure(error));
     }
@@ -2014,7 +2129,13 @@ function createAdbHubServer(options) {
     transport: controller,
     onInstalled: packagesChanged
   });
-  const logcat = new LogcatController({ executor: options.executor, emit: options.emit, pollMs: options.logcatPollMs, captureExecutable: (target) => controller.captureExecutable(target) });
+  const logcat = new LogcatController({
+    executor: options.executor,
+    emit: options.emit,
+    pollMs: options.logcatPollMs,
+    captureSource: (target) => controller.captureSource(target),
+    verifySimulatorCapture: (target, file, transportId) => controller.verifySimulatorCapture(target, file, transportId)
+  });
   const server = createServer(async (req, res) => {
     const reply = (status, data) => {
       if (!res.destroyed) {
@@ -2150,7 +2271,7 @@ function createAdbHubServer(options) {
         return;
       }
       if (url.pathname === "/apk/commit") {
-        reply(200, installer.commit(body.id));
+        reply(200, installer.commit(body.id, body.replace));
         return;
       }
       if (url.pathname === "/apk/cancel") {
