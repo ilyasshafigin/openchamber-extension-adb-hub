@@ -43,21 +43,26 @@ let appDetails: AppDetails | null = null;
 let appDetailsKey: string | null = null;
 let appDetailsLoading = false;
 let appDetailsRequest = 0;
+let permissionNeedsReload = false;
 function currentDetailsKey(current: HubState | null): string | null {
   if (!current?.project || !current.target) return null;
-  return JSON.stringify([contextVersion, current.project.id, current.target.serial, current.target.packageName]);
+  return JSON.stringify([contextVersion, current.project.id, current.target.serial, current.target.packageName, targetIsSimulator(current)]);
 }
 
-function clearAppDetails(): void {
+function targetIsSimulator(current: HubState | null): boolean {
+  return !!current?.target && current.devices.some((device) => device.serial === current.target?.serial && device.simulator === true);
+}
+
+function clearAppDetails(keepPage = false): void {
   appDetailsRequest++;
   appDetails = null; appDetailsKey = null; appDetailsLoading = false;
-  if (mode === 'app-details') mode = 'target';
+  if (!keepPage && mode === 'app-details') mode = 'target';
 }
 
 function loadAppDetails(force = false): void {
   const key = currentDetailsKey(state);
   const eligibleSurface = surface === 'status' ? statusDetailsEligible(state) : surface === 'panel' && (mode === 'target' || mode === 'app-details');
-  if (!eligibleSurface || !key || !allowed(state) || appDetailsLoading || (!force && appDetailsKey === key)) return;
+  if (!eligibleSurface || !key || !allowed(state) || targetIsSimulator(state) || appDetailsLoading || (!force && appDetailsKey === key)) return;
   const request = ++appDetailsRequest;
   appDetailsKey = key; appDetailsLoading = true; appDetails = null;
   render();
@@ -85,6 +90,7 @@ const permissions = createPermissionsView({
 
 function closePermissions(): void {
   permissions.close();
+  permissionNeedsReload = false;
   if (mode === 'permissions') mode = 'target';
 }
 
@@ -111,7 +117,7 @@ function openDeviceTools(): void {
   const project = current.project.id;
   const device = current.devices.find((item) => item.serial === serial);
   mode = 'device-tools';
-  deviceTools = new DeviceToolsView(host, serial, device?.label || serial, () => mode === 'device-tools' && contextVersion === version && state?.project?.id === project && state.selectedSerial === serial && !!state.devices.find((item) => item.serial === serial && item.state === 'device'), () => {
+  deviceTools = new DeviceToolsView(host, serial, device?.label || serial, () => mode === 'device-tools' && contextVersion === version && state?.project?.id === project && state.selectedSerial === serial && !!state.devices.find((item) => item.serial === serial && item.state === 'device'), () => state?.devices.some((item) => item.serial === serial && item.simulator === true) === true, () => {
     closeDeviceTools(); render(); app.querySelector<HTMLElement>('[data-focus-key="button:Device tools"] button')?.focus({ preventScroll: true });
   });
   render();
@@ -514,10 +520,14 @@ function appDetailsPage(parent: HTMLElement, current: HubState): void {
     source.append(element('div', 'permissions-subtitle', device?.label && device.label !== current.target.serial ? `${device.label} · ${current.target.serial}` : current.target.serial));
   }
   page.append(source);
-  const controls = element('div', 'permissions-actions');
-  button(controls, 'Refresh', () => loadAppDetails(true), appDetailsLoading || !allowed(current), appDetailsLoading);
-  page.append(controls);
-  if (appDetailsLoading) page.append(element('p', 'permissions-empty', 'Loading app details…'));
+  const simulator = targetIsSimulator(current);
+  if (!simulator) {
+    const controls = element('div', 'permissions-actions');
+    button(controls, 'Refresh', () => loadAppDetails(true), appDetailsLoading || !allowed(current), appDetailsLoading);
+    page.append(controls);
+  }
+  if (simulator) page.append(element('p', 'permissions-empty', 'App details are unavailable via ADB on Android Simulator.'));
+  else if (appDetailsLoading) page.append(element('p', 'permissions-empty', 'Loading app details…'));
   else if (!appDetails) page.append(element('p', 'permissions-empty', 'App details are unavailable. Try Refresh.'));
   else {
     const info = element('div', 'app-details-info');
@@ -700,11 +710,17 @@ host.onReady((ready) => {
         projectId = next.project.id;
       }
       const sameContext = state?.project?.id === next.project?.id && state?.target?.serial === next.target?.serial && state?.target?.packageName === next.target?.packageName;
+      const typeChanged = !!state && sameContext && targetIsSimulator(state) !== targetIsSimulator(next);
+      const toolsTypeChanged = !!state && state.selectedSerial === next.selectedSerial && state.devices.some((device) => device.serial === state?.selectedSerial && device.simulator === true) !== next.devices.some((device) => device.serial === next.selectedSerial && device.simulator === true);
+      if (typeChanged) { permissions.invalidate(); permissionNeedsReload = mode === 'permissions'; }
       if (!sameContext || !next.targetAvailable) clearAppDetails();
+      else if (typeChanged) clearAppDetails(true);
       state = next;
       if (mode === 'device-tools' && !deviceTools?.isCurrent()) closeDeviceTools();
+      else if (mode === 'device-tools' && toolsTypeChanged) deviceTools?.refresh();
       if (activePopover && sameContext) deferredRender = true;
       else render();
+      if (permissionNeedsReload && mode === 'permissions' && allowed(state)) { permissionNeedsReload = false; permissions.load(); }
     });
     model.start();
   } else render();

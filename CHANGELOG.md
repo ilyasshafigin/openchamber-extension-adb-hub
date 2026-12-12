@@ -1,9 +1,14 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0]
+
+### Added
+
+- Warn before installing an APK on Android Simulator that it replaces the currently installed third-party app, even if their application IDs differ.
 
 ### Fixed
 
+- Explain that **App details** and **Permissions** are unavailable over ADB on Android Simulator instead of offering to retry.
 - Show a single project-context message in **Work Status → ADB** when no project can be identified, instead of disabled controls and a misleading Refresh prompt.
 
 ## [0.5.0]

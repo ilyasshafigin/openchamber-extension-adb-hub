@@ -23,12 +23,13 @@ export class DeviceToolsView {
   private total = 0;
   private replacementResolver: ((replace: boolean) => void) | null = null;
 
-  constructor(private host: HostClient, private serial: string, private deviceLabel: string, private current: () => boolean, private back: () => void) {
+  constructor(private host: HostClient, private serial: string, private deviceLabel: string, private current: () => boolean, private isSimulator: () => boolean, private back: () => void) {
     this.root.className = 'device-tools';
     this.paint();
   }
 
   isCurrent(): boolean { return this.alive && this.current(); }
+  refresh(): void { this.paint(); }
   mount(parent: HTMLElement): void { if (this.root.parentElement !== parent) parent.replaceChildren(this.root); }
   dispose(): void { this.alive = false; this.epoch++; this.resolveReplacement(false); this.file = null; this.screenshot = null; this.root.remove(); }
   private active(version: number): boolean { return this.isCurrent() && this.epoch === version; }
@@ -153,6 +154,7 @@ export class DeviceToolsView {
     const install = this.element('section', 'device-tool-section');
     install.append(this.element('h2', '', 'Install APK'));
     install.append(this.element('p', 'device-tool-hint', 'Choose a local APK.'));
+    if (this.isSimulator()) install.append(this.element('p', 'device-tool-message', 'On Android Simulator, installing an APK replaces the currently installed third-party app, even if the package IDs differ.'));
     const label = this.element('label', 'apk-file-label', this.file ? replaceApkLabel : 'Choose APK');
     const input = this.element('input', 'apk-file'); input.type = 'file'; input.accept = '.apk,application/vnd.android.package-archive'; input.disabled = this.phase !== 'idle';
     input.setAttribute('aria-label', this.file ? replaceApkLabel : 'Choose APK');

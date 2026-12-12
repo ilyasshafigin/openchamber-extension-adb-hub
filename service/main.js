@@ -1030,7 +1030,7 @@ class Controller {
       const model = match[3]?.match(/(?:^|\s)model:(\S+)/)?.[1]?.replace(/_/g, " ");
       const fields = match[3]?.split(/\s+/) ?? [];
       const simulator = fields.includes("device:simulator") && fields.some((field) => /^product:simulator_.+/.test(field));
-      const device = { serial: match[1], label: simulator ? `Android Simulator (${match[1]})` : model || match[1], state: match[2] };
+      const device = { serial: match[1], label: simulator ? `Android Simulator (${match[1]})` : model || match[1], state: match[2], ...simulator ? { simulator: true } : {} };
       const transportId = fields.at(-1)?.match(/^transport_id:(.*)$/)?.[1];
       return [{ device, simulator, transportId, reportsTransport: fields.some((field) => field.startsWith("transport_id:")) }];
     });

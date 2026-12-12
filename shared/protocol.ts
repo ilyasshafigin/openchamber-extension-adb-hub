@@ -2,6 +2,7 @@ export interface Device {
   serial: string;
   label: string;
   state: string;
+  simulator?: true;
 }
 
 export interface Target {

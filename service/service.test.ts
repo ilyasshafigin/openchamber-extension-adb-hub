@@ -794,8 +794,9 @@ describe("Захват Logcat в HTTP-сервисе", () => {
     fake.devices = "List of devices attached\nSERIAL device product:simulator_demo model:Virtual device:simulator transport_id:42\n";
     fake.hold = args => args.includes("jdwp");
     const hub = await serveLogcat(fake, 10);
-    const devices = await (await hub.request("/devices")).json() as { devices: { label: string }[] };
+    const devices = await (await hub.request("/devices")).json() as { devices: { label: string; simulator?: true }[] };
     expect(devices.devices[0]?.label).toBe("Android Simulator (SERIAL)");
+    expect(devices.devices[0]?.simulator).toBe(true);
     const start = hub.start();
     const jdwp = await eventually(() => fake.held.find(proc => proc.args.includes("jdwp")), Boolean);
     jdwp!.stdout.write("111\n");
@@ -849,6 +850,12 @@ describe("Захват Logcat в HTTP-сервисе", () => {
     const fake = new FakeAdb();
     fake.devices = "List of devices attached\nSERIAL device product:simulator_demo model:Pixel device:generic transport_id:42\n";
     const hub = await serveLogcat(fake);
+    const devices = await (await hub.request("/devices")).json() as { devices: object[] };
+    expect(devices.devices[0]).not.toHaveProperty("simulator");
+    fake.devices = "List of devices attached\nSERIAL device product:phone model:Phone device:phone transport_id:42\n";
+    const phone = await (await hub.request("/devices")).json() as { devices: object[] };
+    expect(phone.devices[0]).not.toHaveProperty("simulator");
+    fake.devices = "List of devices attached\nSERIAL device product:simulator_demo model:Pixel device:generic transport_id:42\n";
     expect((await hub.start()).state.pids).toEqual([111]);
     expect(fake.calls.some(args => args.includes("ps"))).toBe(true);
     expect(fake.calls.some(args => args.includes("jdwp"))).toBe(false);

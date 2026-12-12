@@ -39,8 +39,21 @@ export function createPermissionsView({ model, app, getState, getContext, isActi
     return !!permissionTarget && !!current && current.project?.id === permissionTarget.projectId && current.target?.serial === permissionTarget.serial && current.target.packageName === permissionTarget.packageName && getContext() === permissionTarget.context;
   }
 
+  function isSimulator(current: HubState | null): boolean {
+    return !!permissionTarget && !!current?.devices.some((device) => device.serial === permissionTarget?.serial && device.simulator === true);
+  }
+
+  function invalidate(): void {
+    permissionRequest++;
+    permissionSnapshot = null;
+    permissionConfirmation = null;
+    permissionLoading = false;
+    permissionChanging = false;
+  }
+
   function loadPermissions(): void {
     if (!isActive() || permissionLoading || !permissionTargetMatches(getState()) || !allowed(getState())) return;
+    if (isSimulator(getState())) { render(); return; }
     const request = ++permissionRequest;
     permissionLoading = true;
     permissionChanging = false;
@@ -77,19 +90,22 @@ export function createPermissionsView({ model, app, getState, getContext, isActi
       if (permissionSnapshot) source.append(element('div', 'permissions-subtitle', `Android user ${permissionSnapshot.userId}`));
       page.append(source);
     }
-    const actions = element('div', 'permissions-actions');
-    button(actions, 'Reload', loadPermissions, permissionLoading || !allowed(current), permissionLoading);
-    button(actions, 'Open system settings', () => {
-      const snapshot = permissionSnapshot;
-      if (!snapshot || permissionLoading || !permissionTargetMatches(getState()) || !allowed(getState())) return;
-      invoke(() => model.openPermissionSettings(snapshot));
-    }, permissionLoading || !permissionSnapshot || !allowed(current));
-    page.append(actions);
-    const note = element('p', 'permissions-note', 'Unknown means the status could not be determined; it does not mean access was denied. Other system controls may also affect access.');
-    page.append(note);
+    const simulator = isSimulator(current);
+    if (!simulator) {
+      const actions = element('div', 'permissions-actions');
+      button(actions, 'Reload', loadPermissions, permissionLoading || !allowed(current), permissionLoading);
+      button(actions, 'Open system settings', () => {
+        const snapshot = permissionSnapshot;
+        if (!snapshot || permissionLoading || !permissionTargetMatches(getState()) || !allowed(getState())) return;
+        invoke(() => model.openPermissionSettings(snapshot));
+      }, permissionLoading || !permissionSnapshot || !allowed(current));
+      page.append(actions);
+    }
+    if (!simulator) page.append(element('p', 'permissions-note', 'Unknown means the status could not be determined; it does not mean access was denied. Other system controls may also affect access.'));
     const results = element('div', 'permissions-results');
     results.setAttribute('aria-label', 'App permissions');
-    if (permissionLoading) results.append(element('p', 'permissions-empty', permissionChanging ? 'Updating permission…' : 'Loading permissions…'));
+    if (simulator) results.append(element('p', 'permissions-empty', 'Permissions are unavailable via ADB on Android Simulator.'));
+    else if (permissionLoading) results.append(element('p', 'permissions-empty', permissionChanging ? 'Updating permission…' : 'Loading permissions…'));
     else if (!permissionSnapshot) results.append(element('p', 'permissions-empty', 'Could not load permissions. Try Reload.'));
     else if (!permissionSnapshot.permissions.length) results.append(element('p', 'permissions-empty', 'No permissions found for this app.'));
     else for (const permission of permissionSnapshot.permissions) {
@@ -138,6 +154,7 @@ export function createPermissionsView({ model, app, getState, getContext, isActi
   return {
     open(target: Target): void { permissionTarget = target; },
     close: closePermissions,
+    invalidate,
     matches: permissionTargetMatches,
     load: loadPermissions,
     mount: permissionsPage,
