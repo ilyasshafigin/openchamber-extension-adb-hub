@@ -27,6 +27,11 @@ export function createStatusTarget(options: StatusTargetOptions) {
   let selectorOpen = false;
   let selectorIndex = -1;
 
+  function resetSelector(): void {
+    selectorOpen = false;
+    selectorIndex = -1;
+  }
+
   function mount(parent: HTMLElement, current: HubState, details: AppDetails | null): void {
     const serial = current.selectedSerial;
     const device = current.devices.find((item) => item.serial === serial);
@@ -121,5 +126,5 @@ export function createStatusTarget(options: StatusTargetOptions) {
     return selectorOpen && selectorIndex >= 0 ? `project-app-option-${selectorIndex}` : null;
   }
 
-  return { mount, outsideClick, highlightedId };
+  return { mount, outsideClick, highlightedId, resetSelector };
 }

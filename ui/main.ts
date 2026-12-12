@@ -598,9 +598,19 @@ function render(): void {
     }
     return;
   }
-  if (compact) statusTarget(page, current);
+  let notice = localError ? { tone: 'error' as const, text: localError } : current.notice;
+  if (compact && !current.project) {
+    statusTargetView.resetSelector();
+    if (!current.projectLoading && current.notice?.tone === 'error') {
+      notice = { tone: 'error', text: 'Could not identify the project for this chat. Open a project to use ADB actions.' };
+    } else {
+      notice = null;
+      const hint = element('p', 'status-help', current.projectLoading ? 'Finding the project…' : 'Open a project to use ADB actions.');
+      hint.setAttribute('role', 'status');
+      page.append(hint);
+    }
+  } else if (compact) statusTarget(page, current);
   else target(page, current);
-  const notice = localError ? { tone: 'error' as const, text: localError } : current.notice;
   if (notice) {
     const root = element('div', 'notice');
     root.setAttribute('role', notice.tone === 'error' ? 'alert' : 'status');

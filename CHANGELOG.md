@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Show a single project-context message in **Work Status → ADB** when no project can be identified, instead of disabled controls and a misleading Refresh prompt.
+
 ## [0.5.0]
 
 ### Added
